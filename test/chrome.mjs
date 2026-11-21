@@ -1,6 +1,6 @@
 // 测试用的独立 Chrome：临时 user-data-dir（/tmp 下，用完删除）+ --load-extension + CDP
 import { spawn } from 'node:child_process';
-import { cpSync, existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -62,17 +62,25 @@ export const SPACE = { key: ' ', code: 'Space', vk: 32, text: ' ' };
 export const ESC = { key: 'Escape', code: 'Escape', vk: 27 };
 
 /** 把扩展目录复制到临时路径后加载：路径和仓库不同，正好验证 manifest key 让 ID 不变 */
-export const launch = async ({ extSrc, port, headless = true, extraArgs = [] }) => {
+export const launch = async ({ extSrc, port, headless = true, extraArgs = [], nativeHosts = [] }) => {
   if (!CHROME) {
     throw new Error('找不到 Chrome for Testing：运行 npx playwright install chromium，或用 WS_CHROME 指向它的可执行文件');
   }
   const work = mkdtempSync(join(tmpdir(), 'ws-chrome-'));
   const ext = join(work, 'ext');
-  cpSync(extSrc, ext, { recursive: true, filter: (src) => !/node_modules|\/build|\/test|\/scripts|\.git|seed-settings\.json/.test(src.slice(extSrc.length)) });
+  cpSync(extSrc, ext, { recursive: true, filter: (src) => !/node_modules|\/build|\/test|\/scripts|\/tools|\.git|seed-settings\.json/.test(src.slice(extSrc.length)) });
+  const profile = join(work, 'profile');
+  // Chrome 的用户级 native host 清单目录就是 <user-data-dir>/NativeMessagingHosts；
+  // 放进临时 profile，测完随目录一起删掉，不碰真实 Chrome 配置。
+  if (nativeHosts.length) {
+    const dir = join(profile, 'NativeMessagingHosts');
+    mkdirSync(dir, { recursive: true });
+    for (const host of nativeHosts) writeFileSync(join(dir, `${host.name}.json`), JSON.stringify(host, null, 2));
+  }
   const proc = spawn(CHROME, [
     ...(headless ? ['--headless=new'] : []),
     `--remote-debugging-port=${port}`,
-    `--user-data-dir=${join(work, 'profile')}`,
+    `--user-data-dir=${profile}`,
     `--disable-extensions-except=${ext}`,
     `--load-extension=${ext}`,
     '--no-first-run',

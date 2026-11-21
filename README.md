@@ -100,3 +100,45 @@ SHA-256 的前 32 个十六进制字符，再把 0–f 映射成 a–p。之后�
    通话结束后恢复。
 5. **响度均衡照旧。** 空间节点插在增益和限幅器之间，均衡那条链路没有动。页面右下角的均衡面板（HUD）
    读数与各标签页的增益调整应与以前一样工作。
+
+## 头部追踪（实验，默认关）
+
+打开弹窗里的「头部追踪（需要本机程序）」后，扩展用 Chrome Native Messaging 连本机的
+`com.whitedsepulchre.spatial_probe` host，把每一帧 AirPods 姿态（四元数）送到每个标签页，更新该页
+`AudioContext.listener` 的 forward / up。声音仍由页面里的 `PannerNode(HRTF)` 合成，不接管音频输出；
+转头时声源留在房间原位，听到的方向跟着头变。姿态不会改变声像节点的坐标，只改变听者的朝向。
+
+开关默认关。关着时扩展不连 host；打开后连不上就按 1 秒、5 秒、30 秒、5 分钟的间隔静默重试，
+不往控制台刷错误。host 不在是默认状态，扩展的其它功能不受影响。
+
+### 装 host（这几步留给你做，扩展不会替你写清单或装程序）
+
+1. 选一个 host 可执行文件：
+   - 没有 AirPods：用仓库里的 `tools/sim-pose.mjs`，它按 40 Hz 输出慢速正弦 yaw，已经可执行；
+   - 有 AirPods：用 `~/repository/whited-sepulchre-native-probe/probe`，
+     运行参数是 `--no-audio --head-tracking motion --pose native --pose-rate 30`。
+2. 把清单复制到 Chrome 的用户级目录，再把 `path` 改成第 1 步的绝对路径：
+
+   ```sh
+   mkdir -p "$HOME/Library/Application Support/Google/Chrome/NativeMessagingHosts"
+   cp tools/com.whitedsepulchre.spatial_probe.json.example \
+      "$HOME/Library/Application Support/Google/Chrome/NativeMessagingHosts/com.whitedsepulchre.spatial_probe.json"
+   ```
+
+   Chrome for Testing 用 `Google/ChromeForTesting/NativeMessagingHosts/`。文件名必须与 `name` 一致。
+3. 在 `chrome://extensions` 重新加载扩展，打开弹窗勾上「头部追踪」。弹窗会显示已开启；
+   页面里连上 host 后，转头应能听到声源留在原位。
+
+### 撤掉
+
+1. 弹窗里取消「头部追踪」：后台立刻断开 host，并让所有页面把 listener 复位到正前方。
+2. 删除上面那份清单文件。
+3. 若 host 还在跑，结束它（模拟源可用 `pkill -f sim-pose.mjs`；probe 按它的退出键或 `kill`）。
+
+### 实测数字（headless Chrome for Testing + 模拟 host）
+
+`npm run smoke` 把清单写进临时 profile 的 `NativeMessagingHosts/`，用 `tools/sim-pose.mjs` 走完整条链路，
+不改真实 Chrome 配置。40 Hz 的模拟源在页面里测到约 38.7 帧/秒；相邻帧到达间隔的中位数约 26.0 ms。
+端到端额外延迟（每一帧减去观测到的最快一帧，跨进程时钟偏移按最小观测值估计）中位数约 0.19 ms、
+p95 约 0.33 ms。这个办法只能分辨延迟的相对抖动，最快的那个样本把时钟偏移和最小传输延迟一起吸收进去了，
+所以不要把 0.19 ms 当成绝对单向延迟。真实 AirPods 的姿态、授权弹窗和听感没有在这一轮验证。

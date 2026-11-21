@@ -421,8 +421,141 @@ const handleSpatialHello = async (tabId: number): Promise<SpatialReply> => {
   const az = on ? spatialAzimuths(audible.length)[at] ?? 0 : 0;
   lastPlaced.set(tabId, on ? az : PLACE_OFF);
   await sendPlace(tabId, on, az);
-  return { ok: true, on, az };
+  // 新标签页顺手拿一帧最新的头部姿态，不用等下一帧原生数据
+  const pose = poseEnabled && latestPose ? { q: [...latestPose.q], t: latestPose.t } : null;
+  return { ok: true, on, az, pose };
 };
+
+/* ================= 头部追踪（Native Messaging） =================
+   host 与扩展之间是 Chrome 的 Native Messaging：两端都是 4 字节小端长度 + UTF-8 JSON。
+   connectNative 把 host 的帧去掉长度头后作为对象交给 onMessage，所以扩展侧看到的是已经切好的对象；
+   真正需要处理跨 chunk 切帧的是 host 读 stdin 的那一侧（tools/sim-pose.mjs 的 createFrameParser，
+   test/unit.mjs 里逐字节喂给它验证过）。这里做的是逐帧校验与广播。
+   host 不在是默认状态：只有设置打开才连接，失败静默退避，不写日志。 */
+
+const NATIVE_HOST = 'com.whitedsepulchre.spatial_probe';
+// 1s -> 5s -> 30s -> 5min，之后保持 5min
+const POSE_RETRY_MS = [1000, 5000, 30000, 300000];
+
+let posePort: chrome.runtime.Port | null = null;
+let poseEnabled = false;
+let poseRetry = 0;
+let poseTimer: ReturnType<typeof setTimeout> | null = null;
+let latestPose: { q: number[]; t: number } | null = null;
+// 广播用的标签 id 缓存：25–60 帧/秒不适合每帧都查一次 tabs
+let poseTabs: number[] = [];
+
+const refreshPoseTabs = async (): Promise<void> => {
+  try {
+    const ids: number[] = [];
+    for (const t of await chrome.tabs.query({})) {
+      if (t.id !== undefined && !t.discarded) ids.push(t.id);
+    }
+    poseTabs = ids;
+  } catch {
+    poseTabs = [];
+  }
+};
+
+const poseFromHost = (raw: unknown): { q: number[]; t: number } | null => {
+  if (typeof raw !== 'object' || raw === null) return null;
+  const m = raw as { q?: unknown; t?: unknown };
+  if (!Array.isArray(m.q) || m.q.length !== 4) return null;
+  const q = m.q as number[];
+  if (!q.every((v) => typeof v === 'number' && Number.isFinite(v))) return null;
+  if (typeof m.t !== 'number' || !Number.isFinite(m.t)) return null;
+  return { q: [...q], t: m.t };
+};
+
+const postPose = (message: WsPoseMessage): void => {
+  for (const id of poseTabs) {
+    // 没有内容脚本的标签（chrome://、扩展页）会 reject，静默跳过
+    chrome.tabs.sendMessage(id, message).catch(() => undefined);
+  }
+};
+
+const broadcastPose = (pose: { q: number[]; t: number }): void => {
+  latestPose = pose;
+  postPose({ type: 'ws-pose', q: [...pose.q], t: pose.t });
+};
+
+const broadcastReset = (): void => {
+  latestPose = null;
+  const message: WsPoseMessage = { type: 'ws-pose', q: null, t: 0 };
+  // 先按缓存发一遍，再刷新一次列表补上刚打开的标签
+  postPose(message);
+  void refreshPoseTabs().then(() => postPose(message));
+};
+
+const stopPosePort = (): void => {
+  if (poseTimer !== null) {
+    clearTimeout(poseTimer);
+    poseTimer = null;
+  }
+  const p = posePort;
+  posePort = null;
+  if (p) {
+    try { p.disconnect(); } catch { /* 已经断开 */ }
+  }
+};
+
+const schedulePoseRetry = (): void => {
+  if (!poseEnabled || poseTimer !== null) return;
+  const delay = POSE_RETRY_MS[Math.min(poseRetry, POSE_RETRY_MS.length - 1)] ?? 300000;
+  poseRetry++;
+  poseTimer = setTimeout(() => {
+    poseTimer = null;
+    connectPose();
+  }, delay);
+};
+
+const connectPose = (): void => {
+  if (!poseEnabled || posePort) return;
+  let port: chrome.runtime.Port;
+  try {
+    port = chrome.runtime.connectNative(NATIVE_HOST);
+  } catch {
+    schedulePoseRetry();
+    return;
+  }
+  posePort = port;
+  port.onMessage.addListener((raw: unknown) => {
+    const pose = poseFromHost(raw);
+    if (!pose) return;
+    poseRetry = 0;   // 真的收到帧才算连上，重置退避
+    broadcastPose(pose);
+  });
+  port.onDisconnect.addListener(() => {
+    // 读一次 lastError，避免 Chrome 当成未处理的错误；host 不在就安静重连
+    void chrome.runtime.lastError;
+    if (posePort === port) posePort = null;
+    if (poseEnabled) schedulePoseRetry();
+  });
+};
+
+const setHeadTracking = (on: boolean): void => {
+  if (on === poseEnabled) {
+    if (on && !posePort) connectPose();
+    return;
+  }
+  poseEnabled = on;
+  if (on) {
+    poseRetry = 0;
+    void refreshPoseTabs();
+    connectPose();
+  } else {
+    stopPosePort();
+    broadcastReset();
+  }
+};
+
+const syncHeadTrackingSetting = async (): Promise<void> => {
+  const s = await getSettings();
+  setHeadTracking(s.headTracking);
+};
+
+void refreshPoseTabs();
+void syncHeadTrackingSetting();
 
 /* ================= 工具栏图标 ================= */
 
@@ -519,21 +652,32 @@ chrome.runtime.onInstalled.addListener((details) => {
     await refreshIcons();
   })().catch(() => undefined);
 });
-chrome.runtime.onStartup.addListener(() => { void syncPatchScript(); scheduleIcons(); });
+chrome.runtime.onStartup.addListener(() => { void syncPatchScript(); scheduleIcons(); void syncHeadTrackingSetting(); });
 chrome.storage.onChanged.addListener((changes, area) => {
   // 设置里的空间音频开关改了要立刻生效
-  if (area === 'sync' && SETTINGS_KEY in changes) { void syncPatchScript(); scheduleIcons(); void syncSpatial(); }
+  if (area === 'sync' && SETTINGS_KEY in changes) {
+    void syncPatchScript();
+    scheduleIcons();
+    void syncSpatial();
+    // 头部追踪：打开才连 host；关掉立刻断开并让所有页面把 listener 复位
+    setHeadTracking(parseSettings(changes[SETTINGS_KEY]?.newValue).headTracking);
+  }
   if (area === 'session' && PAUSE_KEY in changes) scheduleIcons();
 });
 
+chrome.tabs.onCreated.addListener(() => { void refreshPoseTabs(); });
 chrome.tabs.onActivated.addListener(scheduleIcons);
 chrome.tabs.onUpdated.addListener((_id, info) => {
-  if (info.url !== undefined || info.status === 'loading') scheduleIcons();
+  if (info.url !== undefined || info.status === 'loading') {
+    scheduleIcons();
+    void refreshPoseTabs();
+  }
   if (info.audible !== undefined) void syncSpatial();
 });
 // 关掉的标签要腾出它的位置，也让剩下的标签重排一次
 chrome.tabs.onRemoved.addListener((tabId) => {
   lastPlaced.delete(tabId);
+  void refreshPoseTabs();
   void syncSpatial();
 });
 chrome.windows.onFocusChanged.addListener(scheduleIcons);

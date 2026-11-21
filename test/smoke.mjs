@@ -17,7 +17,8 @@ import { e2e } from './e2e.mjs';
 import { runUnit } from './unit.mjs';
 
 const ROOT = new URL('..', import.meta.url).pathname;
-const PORT_HTTP = 8765;
+// 端口让别人占着时不该整轮测试失败：HTTP 用系统分配的空闲端口，CDP 仍固定（只连自己起的 Chrome）
+let PORT_HTTP = 0;
 const PORT_CDP = 9334;
 
 const PAGE = `<!doctype html><meta charset="utf-8"><title>smoke</title>
@@ -74,6 +75,12 @@ const MEDIA = (extra = '') => `<!doctype html><meta charset="utf-8"><title>media
 </script>`;
 
 const server = createServer((req, res) => {
+  if (req.url === '/blank') {
+    // 没有媒体元素的页面：验证头部姿态不会为了更新 listener 去创建 AudioContext
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    res.end('<!doctype html><meta charset="utf-8"><title>blank</title><body>');
+    return;
+  }
   if (req.url === '/tone.wav') {
     res.writeHead(200, { 'content-type': 'audio/wav' });
     res.end(wav);
@@ -101,9 +108,20 @@ let session = null;
 try {
   await runUnit(check);
 
-  await new Promise((r) => server.listen(PORT_HTTP, '127.0.0.1', r));
-  // 扩展目录复制到随机临时路径再加载：ID 仍是固定值，说明 manifest key 生效
-  session = await launch({ extSrc: ROOT, port: PORT_CDP });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const addr = server.address();
+  if (!addr || typeof addr === 'string') throw new Error('测试服务器没有拿到端口');
+  PORT_HTTP = addr.port;
+  // 扩展目录复制到随机临时路径再加载：ID 仍是固定值，说明 manifest key 生效。
+  // 模拟姿态 host 的清单写进临时 profile 的 NativeMessagingHosts/，不碰真实 Chrome 配置。
+  const simHost = {
+    name: 'com.whitedsepulchre.spatial_probe',
+    description: 'simulated AirPods pose host（smoke）',
+    path: join(ROOT, 'tools/sim-pose.mjs'),
+    type: 'stdio',
+    allowed_origins: [`chrome-extension://${EXT_ID}/`],
+  };
+  session = await launch({ extSrc: ROOT, port: PORT_CDP, nativeHosts: [simHost] });
   const { c } = session;
 
   const worker = await attachWorker(c);

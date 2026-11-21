@@ -102,11 +102,28 @@
 
   /* ================= 空间音频：后台分配的方位转给页面 =================
      方位由后台按可听标签算出（见 background.ts），经 chrome.tabs.sendMessage 到这里；
-     MAIN world 的 main-core 拿不到 chrome.*，所以和响度心跳一样走 postMessage 过桥。 */
+     MAIN world 的 main-core 拿不到 chrome.*，所以和响度心跳一样走 postMessage 过桥。
+     头部姿态走同一条通道：25–60 帧/秒的连续消息，页面还没装好监听时先缓存最近一帧，加载完再补发。 */
+  let lastPose: PosePayload | null = null;
+
+  const postPose = (q: number[] | null, t: number): void => {
+    lastPose = { q, t };
+    try { window.postMessage({ __tc: 'pose', q, t }, '*'); } catch { /* 页面已卸载 */ }
+  };
+
+  const acceptPose = (q: unknown, t: unknown): void => {
+    if (q !== null && (!Array.isArray(q) || q.length !== 4 ||
+      !q.every((v: unknown): v is number => typeof v === 'number' && Number.isFinite(v)))) return;
+    postPose(q === null ? null : (q as number[]).slice(), typeof t === 'number' && Number.isFinite(t) ? t : 0);
+  };
+
   try {
     chrome.runtime.onMessage.addListener((message: unknown) => {
       if (dead || typeof message !== 'object' || message === null) return;
-      const m = message as Partial<WsPlaceMessage>;
+      const m = message as {
+        type?: unknown; on?: unknown; az?: unknown; el?: unknown; q?: unknown; t?: unknown;
+      };
+      if (m.type === 'ws-pose') { acceptPose(m.q, m.t); return; }
       if (m.type !== 'ws-place') return;
       try {
         window.postMessage({
@@ -117,10 +134,19 @@
         }, '*');
       } catch { /* 页面已卸载 */ }
     });
-    // 页面刚跑起来时先问一次自己的方位，后台按 sender.tab.id 回一条 ws-place。
+    // 页面刚跑起来时先问一次自己的方位，后台按 sender.tab.id 回一条 ws-place，
+    // 顺带把最新的头部姿态塞在回复里，新标签页不用等下一帧。
     // 刷新前后标签 id 不变，后台记的「上次发过什么」可能还是刷新前的值，所以这条请求每次都发。
-    chrome.runtime.sendMessage({ type: 'spatial-hello' }).catch(() => { /* 后台没起来就等下一次变更 */ });
+    chrome.runtime.sendMessage<{ type: string }, SpatialReply | undefined>({ type: 'spatial-hello' })
+      .then((reply) => { if (reply?.pose) acceptPose(reply.pose.q, reply.pose.t); })
+      .catch(() => { /* 后台没起来就等下一次变更 */ });
   } catch {
     dead = true;
   }
+
+  // content script 在 document_start 就跑了，main-core 的消息监听可能还没装好：
+  // 页面加载完再补发一次缓存的姿态。之后到达的帧直接转发，不会走这里。
+  const repostPose = (): void => { if (lastPose) postPose(lastPose.q, lastPose.t); };
+  if (document.readyState === 'complete') repostPose();
+  else window.addEventListener('load', repostPose, { once: true });
 })();

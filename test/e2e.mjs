@@ -376,4 +376,116 @@ export async function e2e(c, worker, check, port) {
 
   await setSpatialSetting(true);
   await sleep(300);
+
+  /* ---------- 头部追踪：注入姿态 -> AudioListener ---------- */
+  const poseMsg = (id, q, t = 0) => W(`chrome.tabs.sendMessage(${id}, { type: 'ws-pose', q: ${JSON.stringify(q)}, t: ${t} })`);
+  const head = (id) => W(`chrome.scripting.executeScript({ target: { tabId: ${id} }, world: 'MAIN',
+      func: () => (typeof window.__wsHead === 'function' ? window.__wsHead() : null) })
+    .then((fs) => fs[0]?.result ?? null)`);
+  const nearVec = (v, want, eps = 0.02) =>
+    Array.isArray(v) && v.length === 3 && v.every((x, i) => Math.abs(x - want[i]) <= eps);
+  const half = Math.SQRT1_2;
+
+  const h0 = await head(idF);
+  check('头部追踪：__wsHead 存在，有媒体的标签页里 AudioContext 已建好', Boolean(h0) && h0.hasCtx === true, h0);
+
+  await poseMsg(idF, [half, 0, half, 0], 1.25);
+  await sleep(350);
+  const hYaw = await head(idF);
+  check('头部姿态：q=绕 +Y 90° 时 listener.forward≈(-1,0,0)、up≈(0,1,0)（-Z 前、+Y 上）',
+    Boolean(hYaw) && hYaw.frames > (h0?.frames ?? 0) && nearVec(hYaw.forward, [-1, 0, 0]) && nearVec(hYaw.up, [0, 1, 0]),
+    hYaw);
+
+  const q45 = Math.PI / 4;
+  await poseMsg(idF, [Math.cos(q45 / 2), 0, Math.sin(q45 / 2), 0], 1.5);
+  await sleep(350);
+  const h45 = await head(idF);
+  check('头部姿态：换到绕 +Y 45° 后 forward≈(-0.707,0,-0.707)，位置平滑过渡',
+    Boolean(h45) && nearVec(h45.forward, [-Math.SQRT1_2, 0, -Math.SQRT1_2]) && nearVec(h45.up, [0, 1, 0]),
+    h45);
+
+  await poseMsg(idF, null, 0);
+  await sleep(350);
+  const hReset = await head(idF);
+  check('头部姿态：q:null 把 listener 复位到 forward=(0,0,-1)、up=(0,1,0)',
+    Boolean(hReset) && hReset.q === null && nearVec(hReset.forward, [0, 0, -1]) && nearVec(hReset.up, [0, 1, 0]),
+    hReset);
+
+  // 没有 AudioContext 的页面：姿态只被记住，不为它创建 context
+  await openPage(c, url('g.test', '/blank'));
+  await sleep(800);
+  const idG = await tabId(url('g.test', '/blank'));
+  const gh0 = await head(idG);
+  await poseMsg(idG, [half, 0, half, 0], 2);
+  await sleep(250);
+  const gh1 = await head(idG);
+  check('头部姿态：没有 AudioContext 的页面不建 context，只记住最近一帧',
+    Boolean(gh0) && Boolean(gh1) && gh0.hasCtx === false && gh1.hasCtx === false &&
+    gh1.frames > gh0.frames && gh1.forward === null && gh1.q !== null,
+    { before: gh0, after: gh1 });
+
+  // —— 整条链路：native host -> Native Messaging -> service worker -> content -> main-core ——
+  const htOff = await c.eval(`document.getElementById('headTracking').checked`, P);
+  const htStored = await W(`chrome.storage.sync.get('tc.settings').then((o) => parseSettings(o['tc.settings']).headTracking)`);
+  check('头部追踪默认关：popup 复选框与解析后的设置都是 false', htOff === false && htStored === false, { ui: htOff, stored: htStored });
+
+  await c.eval(`document.getElementById('headTracking').click()`, P);
+  await sleep(500);
+  const htOn = await W(`chrome.storage.sync.get('tc.settings').then((o) => parseSettings(o['tc.settings']).headTracking)`);
+  check('popup 开关：勾选头部追踪立刻写进设置（后台据此连 host）', htOn === true, { stored: htOn });
+
+  // 让 f.test 成为活动标签：页面内的采样定时器不被后台节流
+  await W(`chrome.tabs.get(${idF}).then((t) => chrome.tabs.update(t.id, { active: true }))`);
+  await sleep(1800);
+  const live0 = await head(idF);
+  await sleep(2000);
+  const live1 = await head(idF);
+  const elapsed = (live1?.lastArrival ?? 0) - (live0?.lastArrival ?? 0);
+  const fps = elapsed > 0 ? ((live1?.frames ?? 0) - (live0?.frames ?? 0)) / (elapsed / 1000) : 0;
+  check('整条链路：模拟 host 的帧经 Native Messaging 到达页面（帧率 25–60 Hz 量级）',
+    Boolean(live1) && live1.frames > (live0?.frames ?? 0) + 20 && fps >= 20 && fps <= 70,
+    { fps: Number(fps.toFixed(2)), frames: [live0?.frames, live1?.frames], q: live1?.q });
+
+  // 页面侧采样：每帧的 host 单调时间 t 与页面到达时间 performance.now()
+  const samples = await c.eval(`new Promise((resolve) => {
+      const out = [];
+      let last = null;
+      const t0 = performance.now();
+      const timer = setInterval(() => {
+        const h = window.__wsHead ? window.__wsHead() : null;
+        if (h && h.t !== null && h.lastArrival !== null && h.t !== last) {
+          last = h.t;
+          out.push({ t: h.t, at: h.lastArrival, f: h.forward, u: h.up });
+        }
+        if (performance.now() - t0 >= 1500) { clearInterval(timer); resolve(out); }
+      }, 10);
+    })`, FS);
+  const rows = Array.isArray(samples) ? samples.filter((s) => typeof s.t === 'number' && typeof s.at === 'number') : [];
+  // 到达间隔：相邻两帧在页面里的 performance.now() 差
+  const intervals = rows.slice(1).map((s, i) => s.at - rows[i].at).filter((v) => v > 0).sort((a, b) => a - b);
+  const ipick = (p) => intervals.length ? intervals[Math.min(intervals.length - 1, Math.floor(p * intervals.length))] : null;
+  const arrival = { median: ipick(0.5), p95: ipick(0.95), max: ipick(0.999) };
+  // 跨进程时钟没有共同原点：用 (到达时间 - host t) 的最小观测值当偏移估计。
+  const deltas = rows.map((s) => s.at - s.t * 1000);
+  const offset = deltas.length ? Math.min(...deltas) : 0;
+  const lat = deltas.map((d) => Math.max(0, d - offset)).sort((a, b) => a - b);
+  const pick = (p) => lat.length ? lat[Math.min(lat.length - 1, Math.floor(p * lat.length))] : null;
+  const latency = { n: lat.length, median: pick(0.5), p95: pick(0.95), max: pick(0.999) };
+  const maxDev = rows.reduce((m, s) => {
+    if (!Array.isArray(s.f)) return m;
+    return Math.max(m, Math.abs(s.f[0]) + Math.abs(s.f[1]) + Math.abs(s.f[2] + 1));
+  }, 0);
+  check('整条链路：模拟姿态确实改变了 listener 朝向（不是停留在单位姿态）', maxDev > 0.02, { maxDev });
+  check('整条链路：端到端延迟有实际样本（跨进程偏移按最小观测值估计）',
+    latency.n >= 20 && latency.median !== null && latency.median >= 0 && latency.max !== null,
+    { ...latency, intervalMs: arrival, offsetMs: Number(offset.toFixed(1)) });
+
+  await c.eval(`document.getElementById('headTracking').click()`, P);
+  await sleep(500);
+  const htBack = await head(idF);
+  const htStoredOff = await W(`chrome.storage.sync.get('tc.settings').then((o) => parseSettings(o['tc.settings']).headTracking)`);
+  check('关掉头部追踪：设置回 false，后台广播 q:null，listener 复位',
+    htStoredOff === false && Boolean(htBack) && htBack.q === null &&
+    nearVec(htBack.forward, [0, 0, -1]) && nearVec(htBack.up, [0, 1, 0]),
+    { stored: htStoredOff, head: htBack });
 }

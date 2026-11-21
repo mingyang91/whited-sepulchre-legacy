@@ -1,6 +1,7 @@
 // 纯逻辑单测：在 node vm 里加载编译后的 shared.js，用假的媒体元素跑暂停/恢复状态机
 import { readFileSync } from 'node:fs';
 import { createContext, runInContext } from 'node:vm';
+import { createFrameParser, encodeFrame, quatFromYawPitchRoll } from '../tools/sim-pose.mjs';
 
 const ROOT = new URL('..', import.meta.url).pathname;
 
@@ -17,7 +18,7 @@ export const loadShared = (extraGlobals = {}) => {
   const ctx = createContext({ URL, setTimeout, clearTimeout, Promise, Map, Set, console, ...extraGlobals });
   runInContext(readFileSync(`${ROOT}shared.js`, 'utf8'), ctx);
   // const 声明不挂在 global 上，借一段脚本把它们取出来
-  return runInContext('({ inList, listEntry, sameSite, hostOf, pageHost, normalizeHostLine, addHost, removeHost, iconState, parseSettings, parsePause, spatialAzimuths, wsMediaSweep })', ctx);
+  return runInContext('({ inList, listEntry, sameSite, hostOf, pageHost, normalizeHostLine, addHost, removeHost, iconState, parseSettings, parsePause, spatialAzimuths, poseBasis, wsMediaSweep })', ctx);
 };
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -59,10 +60,83 @@ export const runUnit = async (check) => {
     S.iconState(false, true) === 'listed' && S.iconState(false, false) === 'normal');
 
   check('parseSettings 兜底', JSON.stringify(S.parseSettings({ hosts: ['a.com', 3], mode: 'collapse' })) ===
-    JSON.stringify({ hosts: ['a.com'], escScope: 'current', mode: 'collapse', spatial: true }));
+    JSON.stringify({ hosts: ['a.com'], escScope: 'current', mode: 'collapse', spatial: true, headTracking: false }));
   check('parseSettings：老版本设置里没有 spatial 时补默认值（开），显式的 false 原样保留',
     S.parseSettings({ hosts: [] }).spatial === true && S.parseSettings({ hosts: [], spatial: false }).spatial === false &&
     S.parseSettings({ hosts: [], spatial: 'yes' }).spatial === true);
+
+  // —— 头部追踪：默认关；缺字段、非法值补默认，显式 true/false 原样保留 ——
+  check('parseSettings：headTracking 缺字段补默认（关）、非法值当关、显式布尔原样保留',
+    S.parseSettings({ hosts: [] }).headTracking === false &&
+    S.parseSettings({ hosts: [], headTracking: true }).headTracking === true &&
+    S.parseSettings({ hosts: [], headTracking: false }).headTracking === false &&
+    S.parseSettings({ hosts: [], headTracking: 'yes' }).headTracking === false &&
+    S.parseSettings({ hosts: [], headTracking: 1 }).headTracking === false);
+
+  // —— 四元数 -> forward/up：不推欧拉角，直接旋规范基向量 ——
+  {
+    const near = (a, b, eps = 1e-6) => Math.abs(a - b) <= eps;
+    const nearVec = (v, want, eps = 1e-6) =>
+      Array.isArray(v) && v.length === 3 && v.every((x, i) => near(x, want[i], eps));
+    const B = S.poseBasis;
+    const half = Math.SQRT1_2;
+    const id = B([1, 0, 0, 0]);
+    const yaw90 = B([half, 0, half, 0]);
+    const pitch90 = B([half, half, 0, 0]);
+    const roll90 = B([half, 0, 0, half]);
+    check('四元数换算：identity 的 forward=(0,0,-1)、up=(0,1,0)',
+      Boolean(id) && nearVec(id.forward, [0, 0, -1]) && nearVec(id.up, [0, 1, 0]), id);
+    check('四元数换算：绕 +Y 90° 的 forward=(-1,0,0)、up 不变',
+      Boolean(yaw90) && nearVec(yaw90.forward, [-1, 0, 0]) && nearVec(yaw90.up, [0, 1, 0]), yaw90);
+    check('四元数换算：绕 +X 90° 的 forward=(0,1,0)、up=(0,0,1)',
+      Boolean(pitch90) && nearVec(pitch90.forward, [0, 1, 0]) && nearVec(pitch90.up, [0, 0, 1]), pitch90);
+    check('四元数换算：绕 +Z 90° 时 forward 不变、up=(-1,0,0)',
+      Boolean(roll90) && nearVec(roll90.forward, [0, 0, -1]) && nearVec(roll90.up, [-1, 0, 0]), roll90);
+    const scaled = B([2, 0, 0, 0]);
+    check('四元数换算：长度不为 1 时先归一化（[2,0,0,0] 等价 identity）',
+      Boolean(scaled) && nearVec(scaled.forward, [0, 0, -1]) && nearVec(scaled.up, [0, 1, 0]), scaled);
+    check('四元数换算：坏输入返回 null（非数组、长度不对、NaN、零四元数）',
+      B(null) === null && B([1, 0, 0]) === null && B([1, 0, 0, Number.NaN]) === null &&
+      B([0, 0, 0, 0]) === null && B('q') === null);
+  }
+
+  // —— 模拟 host 的 yaw 方向：正角度 = 头向右转（forward 转向 +X） ——
+  {
+    const B = S.poseBasis;
+    const q0 = quatFromYawPitchRoll(0, 0, 0);
+    const qr = quatFromYawPitchRoll(90, 0, 0);
+    const b0 = B(q0);
+    const br = B(qr);
+    check('模拟姿态：yaw=0 是单位四元数，yaw=+90° 时 forward≈(+1,0,0)（向右转）',
+      Boolean(b0) && Boolean(br) && Math.abs(b0.forward[0]) < 1e-6 &&
+      Math.abs(br.forward[0] - 1) < 1e-6 && Math.abs(br.forward[2]) < 1e-6, { q0, qr, br });
+  }
+
+  // —— Native Messaging 帧：4 字节小端长度 + UTF-8 JSON，逐字节喂也要正确切帧 ——
+  {
+    const got = [];
+    const parser = createFrameParser((m) => got.push(m));
+    const frames = [
+      { cmd: 'zero' },
+      { cmd: 'stop' },
+      { seq: 1, t: 0.1, q: [1, 0, 0, 0], yaw: 0, pitch: 0, roll: 0 },
+    ];
+    const wire = Buffer.concat(frames.map(encodeFrame));
+    for (const byte of wire) parser(Buffer.from([byte]));
+    check('原生帧解析：逐字节喂入（头与 JSON 都跨 chunk）仍解析出全部帧',
+      JSON.stringify(got) === JSON.stringify(frames), got);
+  }
+  {
+    const got = [];
+    const parser = createFrameParser((m) => got.push(m));
+    const a = encodeFrame({ cmd: 'zero' });
+    const b = encodeFrame({ cmd: 'stop' });
+    parser(Buffer.concat([a, b.subarray(0, 3)]));   // 第二帧只有长度头的一半
+    parser(b.subarray(3, 8));                        // 继续到 JSON 中间
+    parser(b.subarray(8));                           // 收尾
+    check('原生帧解析：一个 chunk 里多帧 + 下一帧被切成三段',
+      JSON.stringify(got) === JSON.stringify([{ cmd: 'zero' }, { cmd: 'stop' }]), got);
+  }
 
   // —— 空间音频的方位分配：0 到 5 路查表，更多路数均匀铺开，都在 [-60, 60] 内 ——
   check('方位分配：0 到 5 路按定好的表（一路在正前，两路分居左右）',

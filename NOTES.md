@@ -169,3 +169,50 @@ HRTF 卷积还会改变音色，同一个声音搬到两个方位上，高频会
 macOS 若开着「空间化立体声」（菜单栏或控制中心的音频输出设置，Apple 支持文档 102469），会在扩展的 HRTF 之上
 再叠一层系统空间化，试听时方位会模糊，应先关掉。AirPods 进入通话模式（有任何标签页在用麦克风）时输出变单声道，
 空间化失效，这时听不到定位，通话结束后恢复。
+
+# 头部追踪：协议、平滑与测试方法
+
+## 数据通路
+
+原生 host 与 Chrome 之间是 Native Messaging：两个方向都是 4 字节小端长度 + UTF-8 JSON。扩展侧调用
+`chrome.runtime.connectNative('com.whitedsepulchre.spatial_probe')`；Chrome 负责把 host 的帧去掉长度头，
+逐条交给 `port.onMessage`。所以扩展看到的是已经切好的 JSON 对象，真正要处理跨 chunk 切帧的是 host 读 stdin
+的那一侧：`tools/sim-pose.mjs` 的 `createFrameParser` 用缓冲区攒字节，`test/unit.mjs` 会逐字节喂它，
+覆盖长度头与 JSON 都被切开的情况。后台对每个对象再做一次校验：`q` 必须是 4 个有限数，`t` 必须是有限数；
+坏帧直接丢。
+
+background 只在设置 `tc.settings.headTracking` 为真时连接 host，连不上或断开时静默重连，间隔依次是
+1 秒、5 秒、30 秒、5 分钟；收到一帧就把退避计数清零。关掉开关会断开端口，并广播
+`{ type: 'ws-pose', q: null, t: 0 }`。广播目标用标签 id 缓存，标签创建 / 关闭 / 导航时刷新；
+新标签页启动时沿用 `spatial-hello` 往返，后台在回复里顺带塞一帧最新姿态。
+
+content script 把 `ws-pose` 转成 `window.postMessage({ __tc: 'pose', q, t }, '*')`，再交给 MAIN world 的
+main-core。content 在 `document_start` 就跑，main-core 的监听可能还没装好，所以它缓存最近一帧，
+页面 `load` 时补发一次；之后到达的帧直接转发。
+
+## 四元数与 listener
+
+帧里的 `q` 是 `[w, x, y, z]`，设备系 −Z 朝前、+Y 朝上；不推欧拉角。main-core 把规范基向量 `(0,0,-1)`
+与 `(0,1,0)` 用四元数旋转（`v' = v + 2w(q×v) + 2q×(q×v)`，长度不为 1 时先归一化），得到
+`listener.forwardX/Y/Z` 与 `upX/Y/Z` 的目标值。六个参数都用 `setTargetAtTime(目标, currentTime, 0.02)`
+平滑，节奏是每来一帧推一次，所以 25–60 Hz 的源都不会有台阶感。
+
+只有 `AudioContext` 已经存在时才写 listener；没有 context 时只记住最近一帧，等 `ensureCtx`（媒体接入音频图时）
+再把这一帧补上。不会为了姿态去创建 `AudioContext`。`q: null` 把目标复位成 `(0,0,-1)` / `(0,1,0)`，同样走平滑。
+声像节点的位置仍由标签页方位决定，姿态只改听者朝向。
+
+`window.__wsHead()` 是只读调试快照：`q`、`t`、已接受帧数、最近一帧到达页面时的 `performance.now()`、
+是否有 context，以及 listener 当前的 forward / up。测试用它核对数值，不在正常路径上调用。
+
+## 测试怎么走完整条链路
+
+`test/chrome.mjs` 的 `launch` 支持 `nativeHosts`：启动前把清单写进临时 `--user-data-dir` 的
+`NativeMessagingHosts/` 目录。Chromium 的 `DIR_USER_NATIVE_MESSAGING` 就是 `DIR_USER_DATA/NativeMessagingHosts`，
+所以临时 profile 也能被找到，测完随 profile 一起删除，真实 Chrome 配置不受影响。`test/smoke.mjs` 传入
+`tools/sim-pose.mjs` 的绝对路径和固定扩展 ID 的 `allowed_origins`，端到端测试勾上弹窗开关后，
+模拟 host 被 Chrome 拉起，帧经 Native Messaging、service worker、content、main-core 到达 listener。
+
+帧率用页面里的 `__wsHead().frames` 与 `lastArrival` 算；到达间隔用相邻两帧的 `lastArrival` 差；
+端到端延迟用每一帧的 `lastArrival − t×1000`，再减去这些值的最小值。两个进程的 `performance.now()` 原点不同，
+最小值法只能估计相对抖动，最快样本把时钟偏移和最小传输延迟一起吸进去，绝对单向延迟无法由这组数据分辨。
+实测（40 Hz 模拟源）：页面约 38.7 帧/秒，间隔中位数约 26.0 ms，额外延迟中位数约 0.19 ms、p95 约 0.33 ms。
