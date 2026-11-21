@@ -1,17 +1,24 @@
 // 端到端：在 smoke 起的那个独立 Chrome 里，跑三连空格、图标三态、popup 加入/移除、种子、全屏
 import { existsSync, readFileSync } from 'node:fs';
-import { EXT_ID, SPACE, openPage, sleep } from './chrome.mjs';
+import { createContext, runInContext } from 'node:vm';
+import { EXT_ID, SPACE, attachWorker, openPage, sleep } from './chrome.mjs';
 
 const ROOT = new URL('..', import.meta.url).pathname;
 
 export async function e2e(c, worker, check, port) {
-  const W = worker.eval;
+  let W = worker.eval;
+  const attachWorkerAgain = async () => {
+    const w = await attachWorker(c);
+    if (w) W = w.eval;
+    return w;
+  };
   const url = (host, path = '/media') => `http://${host}:${port}${path}`;
 
   // —— 首次安装的种子：有本地 seed-settings.json 就用它的域名数，否则代码默认的 2 个（不打印域名本身） ——
-  const seedPath = `${ROOT}seed-settings.json`;
-  const expectHosts = existsSync(seedPath) && existsSync(`${ROOT}seed.js`)
-    ? JSON.parse(readFileSync(seedPath, 'utf8')).hosts.length : 2;
+  // 期望值取自扩展实际加载的 seed.js（构建产物），没有它就是代码默认的 2 个
+  const expectHosts = existsSync(`${ROOT}seed.js`)
+    ? (() => { const ctx = createContext({}); runInContext(readFileSync(`${ROOT}seed.js`, 'utf8'), ctx); return ctx.wsSeed.hosts.length; })()
+    : 2;
   const seeded = await W(`chrome.storage.sync.get('tc.settings').then((o) => (o['tc.settings']?.hosts ?? []).length)`);
   check('首次安装用种子初始化设置', seeded === expectHosts, { hosts: seeded });
 
@@ -24,7 +31,12 @@ export async function e2e(c, worker, check, port) {
       func: () => [location.host, [...document.querySelectorAll('video')].map((v) => v.paused)] })
     .then((fs) => Object.fromEntries(fs.map((f) => f.result)))`);
   const pause = () => W(`chrome.storage.session.get('ws.pause').then((o) => o['ws.pause'] ?? null)`);
-  const icon = (id) => W(`iconLog.get(${id}) ?? null`);
+  // 既看代码打算设的状态，也看 Chrome 实际显示的标题（与图标一起设置）；两者一致才返回
+  const icon = (id) => W(`(async () => {
+      const want = iconLog.get(${id}) ?? null;
+      const title = await chrome.action.getTitle(${id} === -1 ? {} : { tabId: ${id} });
+      return want !== null && ICON_TITLE[want] === title ? want : 'mismatch:' + want + ':' + title;
+    })()`);
   const settle = () => sleep(250);
 
   /* ---------- 三连空格：全局暂停 / 恢复 ---------- */
@@ -52,6 +64,9 @@ export async function e2e(c, worker, check, port) {
   await triple(A.sessionId);
   await sleep(600);
   const p1 = await pause();
+  const toggles = JSON.parse(await c.eval('JSON.stringify(window.__toggles ?? [])', A.sessionId));
+  check('第三下空格不交给页面：播放器只切了前两下（停→播），没在扫描前再停一次',
+    toggles.length === 2 && toggles[1] === 'playing', toggles);
   const mid = { a: await videos(ia), b: await videos(ib), c: await videos(ic) };
   check('三连空格：所有标签（含跨域 iframe）在播的媒体都暂停',
     p1?.paused === true && p1.count === 3 &&
@@ -61,16 +76,23 @@ export async function e2e(c, worker, check, port) {
   check('暂停中图标为静音样式（全局与当前标签）', (await icon(-1)) === 'muted' && (await icon(ic)) === 'muted',
     { global: await icon(-1), active: await icon(ic) });
 
-  // 暂停状态在 service worker 重启后仍在：存在 chrome.storage.session
-  await W(`chrome.storage.session.getAccessLevel ? 'ok' : 'ok'`);
+  // 暂停状态在 service worker 重启后仍在（存在 chrome.storage.session）：真的把 worker 停掉
+  const tokenBefore = p1?.token;
+  await c.send('ServiceWorker.enable', {}, A.sessionId);
+  await c.send('ServiceWorker.stopAllWorkers', {}, A.sessionId);
+  await sleep(400);
+  const stopped = !(await c.send('Target.getTargets')).targetInfos.some((t) => t.targetId === worker.info.targetId);
 
-  await triple(B.sessionId);
-  await sleep(800);
+  await triple(B.sessionId);   // 消息唤醒新的 worker，它从 storage.session 读回 token
+  await sleep(1000);
+  const w2 = await attachWorkerAgain();
   const p2 = await pause();
   const after = { a: await videos(ia), b: await videos(ib), c: await videos(ic) };
   check('再三连空格：只恢复被暂停的那些，手动暂停的 C 保持暂停',
     p2?.paused === false && after.a['a.test:' + port]?.[0] === false && after.b['b.test:' + port]?.[0] === false &&
     after.b['other.test:' + port]?.[0] === false && after.c['c.test:' + port]?.[0] === true, { count: p2?.count, after });
+  check('service worker 停掉重启后，暂停状态仍在并能正确恢复', stopped && Boolean(tokenBefore) && p2?.count === 3, { stopped, count: p2?.count });
+  void w2;
 
   /* ---------- popup：加入 / 移除当前域名，图标跟着变 ---------- */
   // 把 A 设为活动标签，再在同一窗口开一个不活动的 popup.html 标签：popup 的“当前标签”就是 A
@@ -118,9 +140,11 @@ export async function e2e(c, worker, check, port) {
 
   // 标签 URL 变化也会刷新：把 A 导航到列表里的域名（先加 b.test 进列表）
   await W(`chrome.storage.sync.get('tc.settings').then((o) => chrome.storage.sync.set({ 'tc.settings': { ...o['tc.settings'], hosts: [...o['tc.settings'].hosts, 'b.test'] } }))`);
+  await sleep(500);   // 让设置变化引起的刷新先跑完，下面的变化只能来自 URL 变化
+  const beforeNav = await icon(ia);
   await c.send('Page.navigate', { url: url('www.b.test') }, A.sessionId);
   await sleep(700);
-  check('标签 URL 变化后刷新图标（www.b.test 命中 b.test）', (await icon(ia)) === 'listed', await icon(ia));
+  check('标签 URL 变化后刷新图标（www.b.test 命中 b.test）', beforeNav === 'normal' && (await icon(ia)) === 'listed', { beforeNav, after: await icon(ia) });
 
   /* ---------- 三连 Esc 与窗口全屏 ---------- */
   await W(`chrome.storage.sync.get('tc.settings').then((o) => chrome.storage.sync.set({ 'tc.settings': { ...o['tc.settings'], escScope: 'current', mode: 'close' } }))`);
@@ -143,7 +167,7 @@ export async function e2e(c, worker, check, port) {
     try { await c.send('Input.dispatchKeyEvent', { type: 'keyUp', ...EscKey }, X); } catch { lostUp = true; }
     await sleep(100);
   }
-  await sleep(1700);   // 越过 Chrome 长按 Esc 的 1.5 秒，但早于兜底恢复的 2 秒
+  await sleep(1650);   // 越过 Chrome 长按 Esc 的 1.5 秒，早于兜底恢复的 1.9 秒
   const st1 = await W(`chrome.windows.get(${winId}, { populate: true }).then((w) => ({ state: w.state, urls: w.tabs.map((t) => t.url || t.pendingUrl) }))`);
   check('三连 Esc 关掉 x.test 后窗口仍保持全屏（未靠兜底恢复）',
     st0 === 'fullscreen' && st1.state === 'fullscreen' && !st1.urls.some((u) => u.includes("x.test")), { st0, st1, lostUp });

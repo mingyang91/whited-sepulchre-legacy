@@ -61,7 +61,17 @@ const wav = (() => {
 const MEDIA = (extra = '') => `<!doctype html><meta charset="utf-8"><title>media</title>
 <body><video id="v" src="http://media.test:${PORT_HTTP}/tone.wav" loop autoplay></video>
 <input id="t">${extra}
-<script>document.getElementById('v').play().catch(() => {});</script>`;
+<script>
+  const v = document.getElementById('v');
+  v.play().catch(() => {});
+  // 像 YouTube 一样：空格切换播放 / 暂停（输入框里不算）
+  addEventListener('keydown', (e) => {
+    if (e.key !== ' ' || e.target instanceof HTMLInputElement) return;
+    e.preventDefault();
+    if (v.paused) v.play().catch(() => {}); else v.pause();
+    (window.__toggles ??= []).push(v.paused ? 'paused' : 'playing');
+  });
+</script>`;
 
 const server = createServer((req, res) => {
   if (req.url === '/tone.wav') {

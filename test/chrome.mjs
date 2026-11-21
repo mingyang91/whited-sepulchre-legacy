@@ -74,10 +74,17 @@ export const launch = async ({ extSrc, port, headless = true, extraArgs = [] }) 
     ...extraArgs,
     'about:blank',
   ], { stdio: 'ignore' });
-  for (let i = 0; i < 80; i++) {
-    try { await fetch(`http://127.0.0.1:${port}/json/version`); break; } catch { await sleep(250); }
+  let c;
+  try {
+    for (let i = 0; i < 80; i++) {
+      try { await fetch(`http://127.0.0.1:${port}/json/version`); break; } catch { await sleep(250); }
+    }
+    c = await Cdp.open(port);
+  } catch (err) {
+    try { proc.kill('SIGKILL'); } catch { /* ignore */ }
+    rmSync(work, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+    throw err;
   }
-  const c = await Cdp.open(port);
   const stop = async () => {
     try { c.close(); } catch { /* ignore */ }
     const exited = new Promise((r) => proc.once('exit', r));
