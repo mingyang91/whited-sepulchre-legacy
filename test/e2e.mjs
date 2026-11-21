@@ -54,6 +54,15 @@ export async function e2e(c, worker, check, port) {
 
   const triple = async (sessionId, key = SPACE) => { for (let i = 0; i < 3; i++) { await c.key(sessionId, key); await sleep(60); } };
 
+  // 页面脚本合成的三连空格 / 三连 Esc：isTrusted 为 false，都不生效
+  await c.eval(`(() => { for (let i = 0; i < 3; i++) {
+      document.body.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', code: 'Space', bubbles: true }));
+      document.body.dispatchEvent(new KeyboardEvent('keyup', { key: ' ', code: 'Space', bubbles: true }));
+    } })()`, A.sessionId);
+  await settle();
+  check('页面合成的三连空格不触发全局暂停', (await pause())?.paused !== true && (await videos(ia))['a.test:' + port]?.[0] === false,
+    await pause());
+
   // 在输入框里打三个空格：不触发
   await c.eval(`document.getElementById('t').focus()`, A.sessionId);
   await triple(A.sessionId);
@@ -146,32 +155,59 @@ export async function e2e(c, worker, check, port) {
   await sleep(700);
   check('标签 URL 变化后刷新图标（www.b.test 命中 b.test）', beforeNav === 'normal' && (await icon(ia)) === 'listed', { beforeNav, after: await icon(ia) });
 
-  /* ---------- 三连 Esc 与窗口全屏 ---------- */
-  await W(`chrome.storage.sync.get('tc.settings').then((o) => chrome.storage.sync.set({ 'tc.settings': { ...o['tc.settings'], escScope: 'current', mode: 'close' } }))`);
-  const winId = await W(`chrome.windows.create({ url: [${JSON.stringify(url('x.test'))}, ${JSON.stringify(url('y.test'))}] }).then((w) => w.id)`);
-  await sleep(1200);
-  await W(`chrome.windows.update(${winId}, { state: 'fullscreen' })`);
-  await sleep(500);
-  const { targetInfos } = await c.send('Target.getTargets');
-  const xt = targetInfos.find((t) => t.url === url('x.test'));
-  const { sessionId: X } = await c.send('Target.attachToTarget', { targetId: xt.targetId, flatten: true });
-  await W(`chrome.tabs.query({ windowId: ${winId} }).then((ts) => chrome.tabs.update(ts.find((t) => t.url.includes('x.test')).id, { active: true }))`);
-  const st0 = await W(`chrome.windows.get(${winId}).then((w) => w.state)`);
-  // 像人手一样按三次：按下后 120ms 松开。松开发给按下时的那个页面；
-  // 如果那时页面已经被关掉，松开就送不到（macOS 上切到别的标签时也一样会丢，见 NOTES.md）
+  /* ---------- 三连 Esc 与窗口全屏（关闭模式、折叠模式各一次） ---------- */
   const EscKey = { key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27 };
-  let lostUp = false;
-  for (let i = 0; i < 3; i++) {
-    await c.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...EscKey }, X);
-    await sleep(120);
-    try { await c.send('Input.dispatchKeyEvent', { type: 'keyUp', ...EscKey }, X); } catch { lostUp = true; }
-    await sleep(100);
-  }
-  await sleep(1650);   // 越过 Chrome 长按 Esc 的 1.5 秒，早于兜底恢复的 1.9 秒
-  const st1 = await W(`chrome.windows.get(${winId}, { populate: true }).then((w) => ({ state: w.state, urls: w.tabs.map((t) => t.url || t.pendingUrl) }))`);
-  check('三连 Esc 关掉 x.test 后窗口仍保持全屏（未靠兜底恢复）',
-    st0 === 'fullscreen' && st1.state === 'fullscreen' && !st1.urls.some((u) => u.includes("x.test")), { st0, st1, lostUp });
-  await sleep(800);
-  const st2 = await W(`chrome.windows.get(${winId}).then((w) => w.state)`);
-  check('2 秒后窗口仍为全屏', st2 === 'fullscreen', st2);
+  const escRun = async (mode, tag) => {
+    await W(`chrome.storage.sync.get('tc.settings').then((o) => chrome.storage.sync.set({ 'tc.settings': { ...o['tc.settings'], escScope: 'current', mode: '${mode}' } }))`);
+    const xu = url(`${tag}.test`);
+    const winId = await W(`chrome.windows.create({ url: [${JSON.stringify(xu)}, ${JSON.stringify(url('y.test'))}] }).then((w) => w.id)`);
+    await sleep(1200);
+    await W(`chrome.windows.update(${winId}, { state: 'fullscreen' })`);
+    await sleep(500);
+    const { targetInfos } = await c.send('Target.getTargets');
+    const xt = targetInfos.find((t) => t.url === xu);
+    const { sessionId: X } = await c.send('Target.attachToTarget', { targetId: xt.targetId, flatten: true });
+    await W(`chrome.tabs.query({ windowId: ${winId} }).then((ts) => chrome.tabs.update(ts.find((t) => t.url.includes('${tag}.test')).id, { active: true }))`);
+    const st0 = await W(`chrome.windows.get(${winId}).then((w) => w.state)`);
+    // 像人手一样按三次：按下后 120ms 松开。松开发给按下时的那个页面；
+    // 如果那时页面已经被关掉，松开就送不到（macOS 上切到别的标签时也一样会丢，见 NOTES.md）
+    let lostUp = false;
+    for (let i = 0; i < 3; i++) {
+      await c.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...EscKey }, X);
+      await sleep(120);
+      try { await c.send('Input.dispatchKeyEvent', { type: 'keyUp', ...EscKey }, X); } catch { lostUp = true; }
+      await sleep(100);
+    }
+    // 1.65 s：越过 Chrome 长按 Esc 的 1.5 秒，早于兜底恢复的 1.9 秒，所以这里看到的是修复本身的效果
+    await sleep(1650);
+    const st1 = await W(`chrome.windows.get(${winId}, { populate: true }).then(async (w) => ({ state: w.state,
+        tabs: w.tabs.map((t) => ({ u: t.url || t.pendingUrl, g: t.groupId, active: t.active })),
+        collapsed: (await chrome.tabGroups.query({ windowId: w.id })).map((g) => g.collapsed) }))`);
+    await W(`chrome.windows.remove(${winId})`);
+    return { st0, st1, lostUp, X };
+  };
+
+  const close = await escRun('close', 'x');
+  check('关闭模式：三连 Esc 关掉 x.test 后窗口仍保持全屏（1.65 s，兜底尚未介入）',
+    close.st0 === 'fullscreen' && close.st1.state === 'fullscreen' && !close.st1.tabs.some((t) => t.u.includes('x.test')),
+    { st0: close.st0, state: close.st1.state, lostUp: close.lostUp });
+
+  const fold = await escRun('collapse', 'z');
+  const zTab = fold.st1.tabs.find((t) => t.u.includes('z.test'));
+  check('折叠模式：三连 Esc 折叠 z.test 并切走后窗口仍保持全屏（1.65 s，兜底尚未介入）',
+    fold.st0 === 'fullscreen' && fold.st1.state === 'fullscreen' && zTab && zTab.g !== -1 && !zTab.active &&
+    fold.st1.collapsed.includes(true), { st0: fold.st0, st1: fold.st1 });
+
+  // 页面脚本合成的三连 Esc：isTrusted 为 false，不关标签（关闭模式下，真按键会把它关掉）
+  await W(`chrome.storage.sync.get('tc.settings').then((o) => chrome.storage.sync.set({ 'tc.settings': { ...o['tc.settings'], escScope: 'current', mode: 'close' } }))`);
+  const synthUrl = url('s.test');
+  const S = await openPage(c, synthUrl);
+  await c.eval(`(() => { for (let i = 0; i < 3; i++) {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      document.dispatchEvent(new KeyboardEvent('keyup', { key: 'Escape', bubbles: true }));
+    } })()`, S.sessionId);
+  await sleep(600);
+  const still = await W(`chrome.tabs.query({}).then((ts) => ts.some((t) => t.url === ${JSON.stringify(synthUrl)}))`);
+  const result = still ? await c.eval('document.documentElement.dataset.tcResult ?? null', S.sessionId) : 'tab-closed';
+  check('页面合成的三连 Esc 不触发关闭', still === true && result === null, { still, result });
 }

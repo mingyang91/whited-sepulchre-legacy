@@ -1,15 +1,22 @@
 // 测试用的独立 Chrome：临时 user-data-dir（/tmp 下，用完删除）+ --load-extension + CDP
 import { spawn } from 'node:child_process';
-import { cpSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { cpSync, existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-export const CHROME = [
-  process.env.WS_CHROME,
-  `${process.env.HOME}/Library/Caches/ms-playwright/chromium-1254/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing`,
-  '/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing',
-  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-].find((p) => p && existsSync(p));
+// 只用 Chrome for Testing：品牌版 Chrome 不认 --load-extension，也不该碰用户自己的浏览器。
+// 先看 WS_CHROME，再找 Playwright 缓存里版本号最大的 chromium-*，最后找 /Applications 下的 Chrome for Testing。
+const CFT = 'Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing';
+const playwrightChrome = () => {
+  const cache = `${process.env.HOME}/Library/Caches/ms-playwright`;
+  let dirs = [];
+  try { dirs = readdirSync(cache).filter((d) => /^chromium-\d+$/.test(d)); } catch { return []; }
+  return dirs
+    .sort((a, b) => Number(b.split('-')[1]) - Number(a.split('-')[1]))
+    .flatMap((d) => ['chrome-mac-arm64', 'chrome-mac-x64', 'chrome-mac'].map((p) => `${cache}/${d}/${p}/${CFT}`));
+};
+export const CHROME = [process.env.WS_CHROME, ...playwrightChrome(), `/Applications/${CFT}`]
+  .find((p) => p && existsSync(p));
 
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -56,7 +63,9 @@ export const ESC = { key: 'Escape', code: 'Escape', vk: 27 };
 
 /** 把扩展目录复制到临时路径后加载：路径和仓库不同，正好验证 manifest key 让 ID 不变 */
 export const launch = async ({ extSrc, port, headless = true, extraArgs = [] }) => {
-  if (!CHROME) throw new Error('找不到 Chrome / Chromium');
+  if (!CHROME) {
+    throw new Error('找不到 Chrome for Testing：运行 npx playwright install chromium，或用 WS_CHROME 指向它的可执行文件');
+  }
   const work = mkdtempSync(join(tmpdir(), 'ws-chrome-'));
   const ext = join(work, 'ext');
   cpSync(extSrc, ext, { recursive: true, filter: (src) => !/node_modules|\/build|\/test|\/scripts|\.git|seed-settings\.json/.test(src.slice(extSrc.length)) });

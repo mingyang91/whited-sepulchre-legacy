@@ -17,7 +17,7 @@ export const loadShared = (extraGlobals = {}) => {
   const ctx = createContext({ URL, setTimeout, clearTimeout, Promise, Map, Set, console, ...extraGlobals });
   runInContext(readFileSync(`${ROOT}shared.js`, 'utf8'), ctx);
   // const 声明不挂在 global 上，借一段脚本把它们取出来
-  return runInContext('({ inList, sameSite, hostOf, pageHost, normalizeHostLine, addHost, removeHost, iconState, parseSettings, parsePause, wsMediaSweep })', ctx);
+  return runInContext('({ inList, listEntry, sameSite, hostOf, pageHost, normalizeHostLine, addHost, removeHost, iconState, parseSettings, parsePause, wsMediaSweep })', ctx);
 };
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -30,14 +30,22 @@ export const runUnit = async (check) => {
     S.pageHost('https://www.Example.COM/a?b') === 'example.com' &&
     S.pageHost('http://sub.example.com:8080/') === 'sub.example.com' &&
     S.pageHost('chrome://extensions') === null && S.pageHost(undefined) === null);
-  check('inList：www. 两边都可写，子域名不算同站',
+  check('inList：www. 两边都可写，子域名算在上级条目里（与补丁 *://*.h/* 一致）',
     S.inList('example.com', ['www.example.com']) && S.inList('www.example.com', ['example.com']) &&
-    !S.inList('a.example.com', ['example.com']) && !S.inList('example.org', ['example.com']));
+    S.inList('jp.example.com', ['example.com']) && S.inList('a.b.example.com', ['www.example.com']) &&
+    !S.inList('example.com', ['jp.example.com']) && !S.inList('badexample.com', ['example.com']) &&
+    !S.inList('example.org', ['example.com']) && S.inList('JP.Example.COM', ['example.com']));
+  check('listEntry 返回命中的那一条', S.listEntry('jp.example.com', ['b.org', 'www.example.com']) === 'www.example.com' &&
+    S.listEntry('x.io', ['b.org']) === null);
   {
     const hosts = ['www.example.com', 'b.org'];
     const added = S.addHost(hosts, S.pageHost('https://example.com/x'));
     const fresh = S.addHost(hosts, S.pageHost('https://www.new.io/'));
     const removed = S.removeHost(hosts, S.pageHost('https://www.example.com/'));
+    const sub = S.addHost(hosts, S.pageHost('https://jp.example.com/'));
+    const subRemoved = S.removeHost(hosts, S.pageHost('https://jp.example.com/'));
+    check('子域名：已被上级条目覆盖不重复加入，在子域名上移除即移除上级条目',
+      sub.length === 2 && subRemoved.length === 1 && subRemoved[0] === 'b.org', { sub, subRemoved });
     check('加入按钮：已在列表中不重复，新域名去 www. 后追加，移除按 inList 命中',
       added.length === 2 && fresh.at(-1) === 'new.io' && S.inList('new.io', fresh) &&
       removed.length === 1 && removed[0] === 'b.org', { added, fresh, removed });

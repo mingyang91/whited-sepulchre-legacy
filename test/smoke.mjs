@@ -66,7 +66,7 @@ const MEDIA = (extra = '') => `<!doctype html><meta charset="utf-8"><title>media
   v.play().catch(() => {});
   // 像 YouTube 一样：空格切换播放 / 暂停（输入框里不算）
   addEventListener('keydown', (e) => {
-    if (e.key !== ' ' || e.target instanceof HTMLInputElement) return;
+    if (!e.isTrusted || e.key !== ' ' || e.target instanceof HTMLInputElement) return;
     e.preventDefault();
     if (v.paused) v.play().catch(() => {}); else v.pause();
     (window.__toggles ??= []).push(v.paused ? 'paused' : 'playing');
