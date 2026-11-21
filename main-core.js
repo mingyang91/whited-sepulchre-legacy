@@ -17,6 +17,7 @@
         scanMedia();
     else
         window.addEventListener('load', scanMedia, { once: true });
+    window.__wsMedia = () => [...media];
     window.__tcPause = () => {
         let n = 0;
         for (const m of media)

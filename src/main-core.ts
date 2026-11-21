@@ -32,6 +32,8 @@
   if (document.readyState === 'complete') scanMedia();
   else window.addEventListener('load', scanMedia, { once: true });
 
+  window.__wsMedia = (): HTMLMediaElement[] => [...media];
+
   window.__tcPause = (): number => {
     let n = 0;
     for (const m of media) if (!m.paused) { m.pause(); n++; }
