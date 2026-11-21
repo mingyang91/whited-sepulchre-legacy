@@ -78,3 +78,23 @@ headless 里松开事件发给新激活的标签仍能停表；macOS 真实窗�
 走的是 `HandleUserPressedEscape`，与上面的计时无关，这是浏览器的固定行为，扩展拦不住也不该拦。
 列表内的站点上 `patch.js` 把 `requestFullscreen` 换成了 CSS 网页全屏，那里 Esc 由 patch.js 自己收起网页全屏。
 如果窗口本身也处于浏览器全屏，修复后三连 Esc 只会退出页面全屏并关闭 / 折叠标签，窗口保持全屏。
+
+# 全局暂停为什么在 MAIN world 里扫描媒体
+
+`background.ts` 用 `chrome.scripting.executeScript({ target: { allFrames: true }, world: 'MAIN', func: wsMediaSweep })`
+在每个 http(s) 标签的每个 frame 里执行暂停 / 恢复。选 MAIN world 而不是 content script（isolated world），理由有三。
+
+1. 游离的媒体元素只有 MAIN world 看得到。很多站点用 `new Audio()` 或 JS 里创建、从不插进 DOM 的 `<video>` 放声音，
+   `querySelectorAll('video,audio')` 找不到它们。`main-core.js` 在 MAIN world 里包了 `HTMLMediaElement.prototype.play`，
+   把每个调用过 `play()` 的元素记进一个集合，并通过 `window.__wsMedia()` 暴露出来。isolated world 有自己的一套
+   `window` 和原型对象，既看不到这个集合，也拦不到页面调用的 `play()`。
+2. 恢复时要用页面自己的 `play()`。MAIN world 里调用的 `m.play()` 会经过 main-core 的包装，元素重新进入登记集合和
+   响度均衡的音频图；isolated world 调用的是未包装的原生方法，均衡就接不回去。
+3. 被暂停的记录（`window.__wsHold`）要和页面元素同生命周期。它存在 MAIN world 的 `window` 上，页面刷新或跳转时自然清空，
+   不会留下指向旧页面元素的记录；service worker 重启也不影响它，因为后台只保存 token（`chrome.storage.session`）。
+
+代价是 MAIN world 里的代码与页面脚本共用全局对象：页面可以改写 `HTMLMediaElement.prototype.pause` 等方法。
+wsMediaSweep 只用到元素的标准属性和方法，`__wsHold` 用 `Object.defineProperty` 设为不可枚举，页面一般不会碰到；
+真被页面改写时，最坏情况是某个元素暂停或恢复不成功，不会影响其他标签。触发按键的 `keys.js` 仍是 isolated world 的
+content script，它只认 `isTrusted` 的真实按键，页面脚本合成的按键触发不了暂停。
+跨域 iframe 靠 `allFrames: true` 覆盖；main-core 只注入 top frame，所以 iframe 里只能扫到 DOM 上的 `<video>` / `<audio>`。
