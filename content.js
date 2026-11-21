@@ -22,11 +22,12 @@
         let last = 0;
         let armedAt = 0;
         addEventListener('keydown', (e) => {
-            if (dead || e.key !== 'Escape' || e.repeat)
+            // 页面脚本合成的按键（isTrusted 为 false）不算，免得网页替用户关掉标签
+            if (dead || !e.isTrusted || e.key !== 'Escape' || e.repeat)
                 return;
             // 只观察，不拦默认行为：站点的 Esc 照常工作
             const now = Date.now();
-            hits = now - last < MAX_GAP ? hits + 1 : 1;
+            hits = now - last <= MAX_GAP ? hits + 1 : 1;
             last = now;
             if (hits < 3)
                 return;
@@ -34,7 +35,7 @@
             armedAt = now;
         }, true);
         addEventListener('keyup', (e) => {
-            if (dead || e.key !== 'Escape' || armedAt === 0)
+            if (dead || !e.isTrusted || e.key !== 'Escape' || armedAt === 0)
                 return;
             const held = Date.now() - armedAt;
             armedAt = 0;

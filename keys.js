@@ -1,6 +1,6 @@
 "use strict";
 // 三连空格：全局暂停 / 恢复。每个 frame 都注入（含跨域 iframe），
-// 焦点落在嵌入播放器里时按空格也能触发。只观察，不拦默认行为。
+// 焦点落在嵌入播放器里时按空格也能触发。前两下只观察；第三下不交给页面（见下）。
 (() => {
     const MAX_GAP = 600; // 与三连 Esc 相同
     let hits = 0;
@@ -18,22 +18,26 @@
     // 第三下空格不交给页面：否则播放器会在暂停扫描之前自己再切一次，把正在播的视频停掉，
     // 这个视频就不在“被本功能暂停”的记录里，恢复时也不会被放起来。
     // 前两下照常交给页面（播放器会停一下再播），第三下连同它的 keypress / keyup 一起吞掉。
-    let swallowUp = false;
+    // 第三下空格之后最多吞掉 1 秒内的 keypress / keyup；松开事件丢了（焦点切走）也不会一直吞后面的空格
+    const SWALLOW_MS = 1000;
+    let swallowUntil = 0;
     const swallow = (e) => {
         e.preventDefault();
         e.stopImmediatePropagation();
     };
     for (const type of ['keypress', 'keyup']) {
         addEventListener(type, (e) => {
-            if (!swallowUp || e.key !== ' ')
+            if (!e.isTrusted || e.key !== ' ' || Date.now() > swallowUntil)
                 return;
             if (type === 'keyup')
-                swallowUp = false;
+                swallowUntil = 0;
             swallow(e);
         }, true);
     }
+    addEventListener('blur', () => { swallowUntil = 0; hits = 0; }, true);
     addEventListener('keydown', (e) => {
-        if (dead)
+        // 页面脚本 dispatchEvent 出来的合成按键不算：只认用户真实的按键
+        if (dead || !e.isTrusted)
             return;
         if (e.key !== ' ') {
             hits = 0;
@@ -52,7 +56,7 @@
             return;
         hits = 0;
         swallow(e);
-        swallowUp = true;
+        swallowUntil = now + SWALLOW_MS;
         try {
             chrome.runtime.sendMessage({ type: 'pause-toggle' }, (res) => {
                 const err = chrome.runtime.lastError;
