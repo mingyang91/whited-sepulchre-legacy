@@ -115,8 +115,17 @@ SHA-256 的前 32 个十六进制字符，再把 0–f 映射成 a–p。之后�
 
 1. 选一个 host 可执行文件：
    - 没有 AirPods：用仓库里的 `tools/sim-pose.mjs`，它按 40 Hz 输出慢速正弦 yaw，已经可执行；
-   - 有 AirPods：用 `~/repository/whited-sepulchre-native-probe/probe`，
-     运行参数是 `--no-audio --head-tracking motion --pose native --pose-rate 30`。
+   - 有 AirPods：用 `~/repository/whited-sepulchre-native-probe/probe`，但它需要
+     `--no-audio --head-tracking motion --pose native --pose-rate 30` 这些参数，而 Chrome 拉起 host 时
+     不会传自定义参数。写一个可执行包装脚本，例如 `~/bin/whited-sepulchre-probe-host`：
+
+     ```sh
+     #!/bin/sh
+     exec /Users/mingyang/repository/whited-sepulchre-native-probe/probe \
+       --no-audio --head-tracking motion --pose native --pose-rate 30
+     ```
+
+     再 `chmod +x`，把清单的 `path` 指向这个包装脚本。
 2. 把清单复制到 Chrome 的用户级目录，再把 `path` 改成第 1 步的绝对路径：
 
    ```sh
