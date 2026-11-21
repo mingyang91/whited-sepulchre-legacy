@@ -108,6 +108,7 @@ ol#blindHistory{margin:8px 0 0 20px;padding:0;font-size:14px}
     <button class="pos" data-az="135" data-el="0">右后 135&#176;</button>
   </div>
   <p id="singleStatus" class="muted">未在播放</p>
+  <p><b>换方位的方式：</b>每点一次方位都是停掉旧声源、从缓冲开头重放一遍，不是把声源平滑搬过去。所以每换一个位置都带一次清晰的起音 —— 瞬态最容易被听出方向，这一点是刻意保留的。三栏（单声源、同时发声、盲测）不会叠在一起响，点哪一栏就接管输出。</p>
   <p><b>在测什么：</b>左右是否稳（<span class="muted">预期：可靠，靠左右耳的时间差与响度差，最稳的一项</span>）；正前 ±60&#176; 内相邻位置能不能分开（<span class="muted">预期：4–6 个位置可行，再密就听不出来</span>）；左上与左下、右上与右下的差别（<span class="muted">预期：弱，而且因人而异，因为用的是浏览器内置的通用 HRTF，不是你自己的耳朵形状</span>）；正后与正前（<span class="muted">预期：不可靠，没有头部追踪时常常被听反，后面的声音会被听成前面</span>）。</p>
 </section>
 
@@ -176,7 +177,7 @@ ol#blindHistory{margin:8px 0 0 20px;padding:0;font-size:14px}
   <h2>7. 自检（离线渲染的实测数据）</h2>
   <p>下面的数字不是听感，是 <code>OfflineAudioContext</code> 把同一段声音离线渲染之后量出来的左右声道有效值（RMS）。它验证的是「方位设置是否真的作用到声道上」：左 60&#176; 应该左声道更响，右 60&#176; 应该右声道更响，正前应该接近平衡。听感只能你自己判断，这一节不替你说听感。</p>
   <div class="row"><button id="selfCheck">运行自检</button><span id="selfStatus" class="muted">未运行</span></div>
-  <table id="selfTable"><thead><tr><th>位置</th><th>模型</th><th>左声道 RMS</th><th>右声道 RMS</th><th>左右差 (dB，正=偏右)</th></tr></thead><tbody></tbody></table>
+  <table id="selfTable"><thead><tr><th>位置</th><th>模型</th><th>左声道 RMS</th><th>右声道 RMS</th><th>左右差 (dB，正=偏左)</th></tr></thead><tbody></tbody></table>
 </section>
 
 <script>
@@ -313,7 +314,12 @@ function killSlot(name) {
 }
 
 /* 任一栏开始播放时先接管输出：三栏（单声源、同时发声、盲测）不会叠在一起响 */
-function takeOver() { killSlot('single'); killSlot('scene'); killSlot('blind'); }
+function takeOver() {
+  killSlot('single'); killSlot('scene'); killSlot('blind');
+  /* 被接管的那两栏状态文字一并清掉，否则界面会继续报已经不响的那一路 */
+  $('singleStatus').textContent = '未在播放';
+  $('sceneStatus').textContent = '未在播放';
+}
 
 function ensureCtx() {
   if (ctx) return ctx;
@@ -448,7 +454,9 @@ async function selfCheck() {
   const models = ['HRTF', 'equalpower'];
   const tb = $('selfTable').querySelector('tbody');
   tb.textContent = '';
-  $('selfStatus').textContent = '渲染中…';
+  /* 先启动上下文，让离线渲染用与播放同一个设备采样率 */
+  const c = startAudio();
+  $('selfStatus').textContent = '渲染中…（设备采样率 ' + c.sampleRate + ' Hz）';
   for (let i = 0; i < cases.length; i++) {
     for (let m = 0; m < models.length; m++) {
       const r = await renderRMS(cases[i][1], cases[i][2], 'noise', models[m], 1);
@@ -460,7 +468,7 @@ async function selfCheck() {
       tb.appendChild(tr);
     }
   }
-  $('selfStatus').textContent = '完成（离线渲染，48 kHz 附近，1 秒，脉冲宽带噪声）';
+  $('selfStatus').textContent = '完成（离线渲染 ' + c.sampleRate + ' Hz，1 秒，脉冲宽带噪声；只覆盖第 2 节那种单声源）';
 }
 
 /* ---------------------------- 界面接线 ---------------------------- */
@@ -535,8 +543,10 @@ function loadFile(file) {
     kind = 'file';
     $('kindFile').disabled = false;
     document.querySelectorAll('button.kind').forEach(function (o) { o.classList.toggle('on', o.dataset.kind === 'file'); });
-    info.textContent = file.name + ' · ' + decoded.duration.toFixed(1) + ' 秒 · ' +
+    /* 这个采样率是解码后缓冲的（已重采样到设备采样率），不是文件头里的那个 */
+    info.textContent = file.name + ' · ' + decoded.duration.toFixed(1) + ' 秒 · 解码后 ' +
       decoded.sampleRate + ' Hz · ' + decoded.numberOfChannels + ' 声道（循环播放）';
+    setStatus('音色切换为 本地文件（' + file.name + '）');
     if (slots.single && lastSingle) playSingle(lastSingle.az, lastSingle.el);
   }).catch(function (err) {
     info.textContent = '解码失败：' + (err && err.message ? err.message : err);
