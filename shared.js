@@ -3,7 +3,7 @@
 // 这是一个经典脚本：顶层声明进全局作用域，不能有 import/export。
 const SETTINGS_KEY = 'tc.settings';
 const PAUSE_KEY = 'ws.pause';
-const DEFAULTS = { hosts: ['pornhub.com', 'missav.ws'], escScope: 'current', mode: 'close' };
+const DEFAULTS = { hosts: ['pornhub.com', 'missav.ws'], escScope: 'current', mode: 'close', spatial: true };
 const HOST_RE = /^[a-z0-9-]+(\.[a-z0-9-]+)+$/i;
 /** 把 storage 里读出来的任意值收成合法的 Settings；缺字段用默认值补 */
 const parseSettings = (raw) => {
@@ -16,7 +16,37 @@ const parseSettings = (raw) => {
             : [...DEFAULTS.hosts],
         escScope: s.escScope === 'list' ? 'list' : 'current',
         mode: s.mode === 'collapse' ? 'collapse' : 'close',
+        // 老版本的设置里没有这一项：按默认值补上（缺省打开）
+        spatial: typeof s.spatial === 'boolean' ? s.spatial : DEFAULTS.spatial,
     };
+};
+/** 空间音频只做前方水平弧线：方位角绝对值上限（度） */
+const SPATIAL_MAX_AZ = 60;
+/**
+ * 同时可听的声音有几路 -> 每路的水平方位角（度，0 是正前，负值在左）。
+ * 调用方按标签 index 排序后传进来，所以同一组标签每次算出的方位一致。
+ * 人只靠双耳时间差和强度差判断左右（见 NOTES.md），相邻两路隔开 30° 以上就分得开，
+ * 所以 1 到 5 路用定好的表，6 路及以上在 [-60, 60] 上均匀铺开。
+ */
+const spatialAzimuths = (n) => {
+    if (!Number.isFinite(n) || n < 1)
+        return [];
+    const count = Math.floor(n);
+    const fixed = {
+        1: [0],
+        2: [-30, 30],
+        3: [-60, 0, 60],
+        4: [-60, -20, 20, 60],
+        5: [-60, -30, 0, 30, 60],
+    };
+    const hit = fixed[count];
+    if (hit)
+        return [...hit];
+    const out = [];
+    for (let i = 0; i < count; i++) {
+        out.push(Number((-SPATIAL_MAX_AZ + (2 * SPATIAL_MAX_AZ * i) / (count - 1)).toFixed(1)));
+    }
+    return out;
 };
 /** URL -> 去掉 www. 的 hostname；拿不到就是 null */
 const hostOf = (url) => {

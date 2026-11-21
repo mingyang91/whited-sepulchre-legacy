@@ -17,7 +17,7 @@ export const loadShared = (extraGlobals = {}) => {
   const ctx = createContext({ URL, setTimeout, clearTimeout, Promise, Map, Set, console, ...extraGlobals });
   runInContext(readFileSync(`${ROOT}shared.js`, 'utf8'), ctx);
   // const 声明不挂在 global 上，借一段脚本把它们取出来
-  return runInContext('({ inList, listEntry, sameSite, hostOf, pageHost, normalizeHostLine, addHost, removeHost, iconState, parseSettings, parsePause, wsMediaSweep })', ctx);
+  return runInContext('({ inList, listEntry, sameSite, hostOf, pageHost, normalizeHostLine, addHost, removeHost, iconState, parseSettings, parsePause, spatialAzimuths, wsMediaSweep })', ctx);
 };
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -59,7 +59,38 @@ export const runUnit = async (check) => {
     S.iconState(false, true) === 'listed' && S.iconState(false, false) === 'normal');
 
   check('parseSettings 兜底', JSON.stringify(S.parseSettings({ hosts: ['a.com', 3], mode: 'collapse' })) ===
-    JSON.stringify({ hosts: ['a.com'], escScope: 'current', mode: 'collapse' }));
+    JSON.stringify({ hosts: ['a.com'], escScope: 'current', mode: 'collapse', spatial: true }));
+  check('parseSettings：老版本设置里没有 spatial 时补默认值（开），显式的 false 原样保留',
+    S.parseSettings({ hosts: [] }).spatial === true && S.parseSettings({ hosts: [], spatial: false }).spatial === false &&
+    S.parseSettings({ hosts: [], spatial: 'yes' }).spatial === true);
+
+  // —— 空间音频的方位分配：0 到 5 路查表，更多路数均匀铺开，都在 [-60, 60] 内 ——
+  check('方位分配：0 到 5 路按定好的表（一路在正前，两路分居左右）',
+    JSON.stringify(S.spatialAzimuths(0)) === '[]' &&
+    JSON.stringify(S.spatialAzimuths(1)) === '[0]' &&
+    JSON.stringify(S.spatialAzimuths(2)) === '[-30,30]' &&
+    JSON.stringify(S.spatialAzimuths(3)) === '[-60,0,60]' &&
+    JSON.stringify(S.spatialAzimuths(4)) === '[-60,-20,20,60]' &&
+    JSON.stringify(S.spatialAzimuths(5)) === '[-60,-30,0,30,60]',
+    { two: S.spatialAzimuths(2), four: S.spatialAzimuths(4) });
+
+  {
+    // 6 路及以上：首尾顶到 ±60，从 -60 到 60 等距（角度取到 0.1 度，所以允许 0.05 的取整误差）
+    const even = (n) => {
+      const a = S.spatialAzimuths(n);
+      const ideal = (i) => -60 + (120 * i) / (n - 1);
+      const steps = a.slice(1).map((v, i) => v - a[i]);
+      return a.length === n && a[0] === -60 && a[n - 1] === 60 &&
+        a.every((v, i) => Math.abs(v - ideal(i)) <= 0.05 + 1e-9) &&
+        a.every((v, i) => i === 0 || v > a[i - 1]) &&
+        Math.max(...steps) - Math.min(...steps) <= 0.11;
+    };
+    check('方位分配：6 路及以上在 [-60, 60] 上等距铺开，偶数路数关于 0 对称，奇数路数有一路在正前',
+      even(6) && even(7) && even(8) && even(9) && even(20) &&
+      S.spatialAzimuths(6)[1] === -36 && S.spatialAzimuths(7)[3] === 0 &&
+      S.spatialAzimuths(9)[1] === -45 && S.spatialAzimuths(20)[19] === 60,
+      { six: S.spatialAzimuths(6), eight: S.spatialAzimuths(8), nine: S.spatialAzimuths(9) });
+  }
 
   // —— 暂停/恢复状态机：只恢复被本功能暂停的元素 ——
   const frame = () => {

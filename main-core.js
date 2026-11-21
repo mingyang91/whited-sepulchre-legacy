@@ -48,6 +48,11 @@
         Math.random().toString(36).slice(2) + Date.now().toString(36);
     let ctx = null;
     let limiter = null;
+    // 空间音频：后台按可听标签分配方位，这里在 gain 与限幅器之间插 / 拆一个 panner
+    let panner = null;
+    let spatialOn = false;
+    let spatialAz = 0;
+    let spatialEl = 0;
     let myDb = -100;
     let shownDb = -100;
     let lastTarget = 1;
@@ -81,11 +86,21 @@
         if (e.source !== window)
             return;
         const d = e.data;
-        if (!d || d.__tc !== 'board' || !d.board)
+        if (!d)
             return;
-        for (const v of Object.values(d.board))
-            if (v && typeof v.ts === 'number')
-                learn(v);
+        if (d.__tc === 'board' && d.board) {
+            for (const v of Object.values(d.board))
+                if (v && typeof v.ts === 'number')
+                    learn(v);
+            return;
+        }
+        // 后台 -> content -> 这里：这一路该放在哪个方位（content.ts 的转发）。
+        // 方位角夹回 [-60, 60]：本版只做前方弧线，越界的值一律当正前处理
+        if (d.__tc === 'place') {
+            const el = typeof d.el === 'number' && Number.isFinite(d.el) ? d.el : 0;
+            const raw = typeof d.az === 'number' && Number.isFinite(d.az) ? d.az : 0;
+            setSpatial(d.on === true, Math.max(-MAX_AZ, Math.min(MAX_AZ, raw)), el);
+        }
     });
     const ensureCtx = () => {
         if (ctx)
@@ -118,6 +133,77 @@
             return false;
         }
     };
+    /* ================= 2b. 按标签页定位的空间音频 ================= */
+    // 只有正在发声的标签页拿非零方位（后台决定），别的标签页留在正前。方位只做水平弧线，
+    // 仰角恒为 0。panner 插在 gain 与限幅器之间，响度均衡那一套完全不碰。
+    // 本文件是经典脚本，用不到 shared.js 的常量，这里重写一遍上限（与 shared.ts 的 SPATIAL_MAX_AZ 一致）
+    const MAX_AZ = 60;
+    // 位置用指数平滑走过去（时间常数 0.05 秒），方位改变时不会有咔哒声
+    const placeAt = (p, az, el, t) => {
+        const a = az * Math.PI / 180;
+        const e = el * Math.PI / 180;
+        p.positionX.setTargetAtTime(Math.sin(a) * Math.cos(e), t, 0.05);
+        p.positionY.setTargetAtTime(Math.sin(e), t, 0.05);
+        p.positionZ.setTargetAtTime(-Math.cos(a) * Math.cos(e), t, 0.05); // -Z 是正前方
+    };
+    // 一个页面里所有媒体的 gain 共用同一个 panner。它只在这里建一次，也只在建的时候 connect 一次：
+    // 重复 connect 同一对节点会让信号按连接的条数叠上去。
+    const ensurePanner = () => {
+        if (panner)
+            return panner;
+        const c = ensureCtx();
+        const p = c.createPanner();
+        p.panningModel = 'HRTF';
+        p.rolloffFactor = 0; // 只要方向，不要距离衰减
+        p.channelCount = 1; // 先混成单声道再定位：HRTF 本来就是双耳卷积，输入越少越干净
+        p.channelCountMode = 'explicit';
+        placeAt(p, spatialAz, spatialEl, c.currentTime);
+        if (limiter)
+            p.connect(limiter);
+        panner = p;
+        return p;
+    };
+    const dropPanner = () => {
+        if (!panner)
+            return;
+        try {
+            panner.disconnect();
+        }
+        catch { /* 已经断开 */ }
+        panner = null;
+    };
+    // 一个媒体的 gain 接到限幅器：开着空间音频就走 panner，关掉就直连。
+    // 改接线前先断开 gain 的所有输出，免得接成两条路把音量叠上去。
+    const wire = (rec) => {
+        if (!ctx || !limiter)
+            return;
+        try {
+            rec.gain.disconnect();
+        }
+        catch { /* 还没连过 */ }
+        if (!spatialOn) {
+            rec.gain.connect(limiter);
+            return;
+        }
+        const p = ensurePanner();
+        placeAt(p, spatialAz, spatialEl, ctx.currentTime);
+        rec.gain.connect(p);
+    };
+    const setSpatial = (on, az, el) => {
+        if (on === spatialOn && az === spatialAz && el === spatialEl)
+            return; // 重复消息不重排一遍
+        spatialOn = on;
+        spatialAz = az;
+        spatialEl = el;
+        if (!on)
+            dropPanner();
+        if (!ctx || !limiter)
+            return; // 音频图还没建起来：attach 时按当前状态接线
+        if (on)
+            placeAt(ensurePanner(), az, el, ctx.currentTime);
+        for (const rec of attached.values())
+            wire(rec);
+    };
     const attach = (el) => {
         if (attached.has(el) || !eligible(el))
             return;
@@ -138,8 +224,9 @@
         gain.gain.value = 1;
         src.connect(an);
         an.connect(gain);
-        gain.connect(lim);
-        attached.set(el, { an, gain, buf: new Float32Array(an.fftSize), last: 1 });
+        const rec = { an, gain, buf: new Float32Array(an.fftSize), last: 1 };
+        attached.set(el, rec);
+        wire(rec);
     };
     const tick = () => {
         if (!ctx)
@@ -301,6 +388,28 @@
         start();
     else
         window.addEventListener('load', start, { once: true });
+    // 空间音频的只读快照：返回的必须是能结构化克隆的普通值，别把 AudioNode 本身塞进去
+    window.__wsSpatial = () => {
+        const node = panner;
+        if (!node)
+            return { on: spatialOn, az: spatialAz, el: spatialEl, panners: [] };
+        const one = {
+            panningModel: node.panningModel,
+            channelCount: node.channelCount,
+            channelCountMode: node.channelCountMode,
+            rolloffFactor: node.rolloffFactor,
+            // setTargetAtTime 是渐变的：这几个值是读的那一刻正在生效的位置
+            x: node.positionX.value,
+            y: node.positionY.value,
+            z: node.positionZ.value,
+        };
+        return {
+            on: spatialOn,
+            az: spatialAz,
+            el: spatialEl,
+            panners: [...attached.keys()].map(() => ({ ...one })),
+        };
+    };
     window.__wsLoud = () => ({
         db: myDb,
         shown: shownDb,

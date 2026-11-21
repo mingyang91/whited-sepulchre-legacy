@@ -101,4 +101,31 @@
     catch {
         dead = true;
     }
+    /* ================= 空间音频：后台分配的方位转给页面 =================
+       方位由后台按可听标签算出（见 background.ts），经 chrome.tabs.sendMessage 到这里；
+       MAIN world 的 main-core 拿不到 chrome.*，所以和响度心跳一样走 postMessage 过桥。 */
+    try {
+        chrome.runtime.onMessage.addListener((message) => {
+            if (dead || typeof message !== 'object' || message === null)
+                return;
+            const m = message;
+            if (m.type !== 'ws-place')
+                return;
+            try {
+                window.postMessage({
+                    __tc: 'place',
+                    on: m.on === true,
+                    az: typeof m.az === 'number' ? m.az : 0,
+                    el: typeof m.el === 'number' ? m.el : 0,
+                }, '*');
+            }
+            catch { /* 页面已卸载 */ }
+        });
+        // 页面刚跑起来时先问一次自己的方位，后台按 sender.tab.id 回一条 ws-place。
+        // 刷新前后标签 id 不变，后台记的「上次发过什么」可能还是刷新前的值，所以这条请求每次都发。
+        chrome.runtime.sendMessage({ type: 'spatial-hello' }).catch(() => { });
+    }
+    catch {
+        dead = true;
+    }
 })();

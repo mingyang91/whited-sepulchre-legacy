@@ -32,14 +32,23 @@
             return;
         box.value = filled = hosts.join('\n');
     };
+    const spatial = el('spatial');
     const fillForm = (s) => {
         el('hosts').value = filled = s.hosts.join('\n');
+        spatial.checked = s.spatial;
         const scope = document.querySelector(`input[name="scope"][value="${s.escScope === 'list' ? 'list' : 'current'}"]`);
         if (scope)
             scope.checked = true;
         const mode = document.querySelector(`input[name="mode"][value="${s.mode === 'collapse' ? 'collapse' : 'close'}"]`);
         if (mode)
             mode.checked = true;
+    };
+    /* ---------- 空间音频开关 ---------- */
+    // 勾上 / 取消立刻写进 storage：后台的 storage.onChanged 会重算并重发方位，不用等「保存」
+    spatial.onchange = async () => {
+        const s = await readSettings();
+        await chrome.storage.sync.set({ [SETTINGS_KEY]: { ...s, spatial: spatial.checked } });
+        show(spatial.checked ? '空间音频已开启' : '空间音频已关闭', true);
     };
     /* ---------- 全局暂停 ---------- */
     const pauseState = el('pauseState');
@@ -130,6 +139,9 @@
     chrome.storage.onChanged.addListener((changes, area) => {
         if (area === 'session' && PAUSE_KEY in changes)
             void refreshPause();
+        // 别的窗口 / 别处改了设置：跟上开关的状态，别显示成相反的
+        if (area === 'sync' && SETTINGS_KEY in changes)
+            spatial.checked = parseSettings(changes[SETTINGS_KEY]?.newValue).spatial;
     });
     el('save').onclick = async () => {
         const hosts = [...new Set(el('hosts').value.split(/[\s,]+/).map(normalizeHostLine).filter(Boolean))];
@@ -145,6 +157,8 @@
                 hosts,
                 escScope: scope ? scope.value : 'current',
                 mode: mode ? mode.value : 'close',
+                // 不带上它的话，「保存」会把空间音频开关按默认值（开）重新打开
+                spatial: spatial.checked,
             }),
         });
         filled = el('hosts').value;

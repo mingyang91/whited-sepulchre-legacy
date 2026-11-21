@@ -373,6 +373,67 @@ const togglePause = () => {
     pauseChain = run.catch(() => undefined);
     return run;
 };
+/* ================= 按标签页定位的空间音频 ================= */
+// 上一次发给每个标签的方位；-1 表示「已关掉（on: false）」，没记过就是 undefined。
+// 只在内存里：service worker 被回收后是空的，下一次重算会给所有标签补一遍，不会留下旧方位。
+const PLACE_OFF = -1;
+const lastPlaced = new Map();
+const sendPlace = async (tabId, on, az) => {
+    const message = { type: 'ws-place', on, az, el: 0 };
+    try {
+        await chrome.tabs.sendMessage(tabId, message);
+        return true;
+    }
+    catch {
+        return false; // chrome:// 这类没有内容脚本的标签
+    }
+};
+// 正在发声的标签，按标签 index 排序（同一组标签每次算出的方位一致）；跨窗口时 index 相同的按窗口排
+const audibleTabs = async () => {
+    const tabs = await chrome.tabs.query({ audible: true });
+    return tabs
+        .filter((t) => t.id !== undefined && !t.discarded)
+        .sort((a, b) => (a.index - b.index) || (a.windowId - b.windowId));
+};
+// 要不要真的插 panner：只有两路以上同时在发声才值得。只发声一路时它本来就在正前，
+// 过一遍 HRTF 只会把立体声磨成单声道、还改音色，什么也没换来，不如让它直连。
+const spatialise = (settings, audibleCount) => settings.spatial && audibleCount >= 2;
+// 按当前的可听集合重算方位，只给方位变了的标签发一条 ws-place。
+const syncSpatial = async () => {
+    const [settings, audible, all] = await Promise.all([getSettings(), audibleTabs(), chrome.tabs.query({})]);
+    const on = spatialise(settings, audible.length);
+    const azimuths = on ? spatialAzimuths(audible.length) : [];
+    const want = new Map();
+    audible.forEach((t, i) => { if (t.id !== undefined)
+        want.set(t.id, azimuths[i] ?? 0); });
+    let sent = 0;
+    await Promise.all(all.map(async (t) => {
+        const id = t.id;
+        if (id === undefined || t.discarded)
+            return;
+        const target = on ? want.get(id) : undefined;
+        const prev = lastPlaced.get(id);
+        if (target === undefined ? prev === PLACE_OFF : prev === target)
+            return; // 没变化
+        const ok = await sendPlace(id, target !== undefined, target ?? 0);
+        lastPlaced.set(id, target ?? PLACE_OFF);
+        if (ok)
+            sent++;
+    }));
+    return sent;
+};
+// content script 启动时来问自己的方位。不走 lastPlaced：标签刷新前后 id 不变，
+// 页面里的音频图却是全新的，必须每次都按当前的可听集合算一条发回去。
+const handleSpatialHello = async (tabId) => {
+    const [settings, audible] = await Promise.all([getSettings(), audibleTabs()]);
+    const at = audible.findIndex((t) => t.id === tabId);
+    // 设置里关掉、或只有这一路在发声时一律 on: false：这个标签回到直连
+    const on = spatialise(settings, audible.length) && at >= 0;
+    const az = on ? spatialAzimuths(audible.length)[at] ?? 0 : 0;
+    lastPlaced.set(tabId, on ? az : PLACE_OFF);
+    await sendPlace(tabId, on, az);
+    return { ok: true, on, az };
+};
 /* ================= 工具栏图标 ================= */
 const ICON_TITLE = {
     normal: 'whited sepulchre',
@@ -427,7 +488,7 @@ const handleList = async (action, rawHost) => {
     await refreshIcons();
     return { ok: true, host, listed: inList(host, hosts) };
 };
-chrome.runtime.onMessage.addListener((message, _sender, reply) => {
+chrome.runtime.onMessage.addListener((message, sender, reply) => {
     if (typeof message !== 'object' || message === null)
         return;
     const msg = message;
@@ -443,6 +504,13 @@ chrome.runtime.onMessage.addListener((message, _sender, reply) => {
         run = handleList('add', host);
     else if (msg.type === 'list-remove')
         run = handleList('remove', host);
+    else if (msg.type === 'spatial-hello') {
+        // 谁发的就回谁的方位：sender.tab 只有内容脚本发来的消息才有
+        const tabId = sender.tab?.id;
+        run = tabId === undefined
+            ? Promise.resolve({ ok: false, on: false, az: 0, error: 'no-tab' })
+            : handleSpatialHello(tabId);
+    }
     if (!run)
         return;
     run.then((res) => reply(res), (err) => reply({ ok: false, error: String(err?.message ?? err) }));
@@ -462,9 +530,11 @@ chrome.runtime.onInstalled.addListener((details) => {
 });
 chrome.runtime.onStartup.addListener(() => { void syncPatchScript(); scheduleIcons(); });
 chrome.storage.onChanged.addListener((changes, area) => {
+    // 设置里的空间音频开关改了要立刻生效
     if (area === 'sync' && SETTINGS_KEY in changes) {
         void syncPatchScript();
         scheduleIcons();
+        void syncSpatial();
     }
     if (area === 'session' && PAUSE_KEY in changes)
         scheduleIcons();
@@ -473,6 +543,13 @@ chrome.tabs.onActivated.addListener(scheduleIcons);
 chrome.tabs.onUpdated.addListener((_id, info) => {
     if (info.url !== undefined || info.status === 'loading')
         scheduleIcons();
+    if (info.audible !== undefined)
+        void syncSpatial();
+});
+// 关掉的标签要腾出它的位置，也让剩下的标签重排一次
+chrome.tabs.onRemoved.addListener((tabId) => {
+    lastPlaced.delete(tabId);
+    void syncSpatial();
 });
 chrome.windows.onFocusChanged.addListener(scheduleIcons);
 // service worker 每次被唤醒都对一遍图标（重启后 tab 级图标可能已丢）
