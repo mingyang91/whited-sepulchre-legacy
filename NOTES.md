@@ -194,8 +194,12 @@ main-core。content 在 `document_start` 就跑，main-core 的监听可能还�
 
 帧里的 `q` 是 `[w, x, y, z]`，设备系 −Z 朝前、+Y 朝上；不推欧拉角。main-core 把规范基向量 `(0,0,-1)`
 与 `(0,1,0)` 用四元数旋转（`v' = v + 2w(q×v) + 2q×(q×v)`，长度不为 1 时先归一化），得到
-`listener.forwardX/Y/Z` 与 `upX/Y/Z` 的目标值。六个参数都用 `setTargetAtTime(目标, currentTime, 0.02)`
-平滑，节奏是每来一帧推一次，所以 25–60 Hz 的源都不会有台阶感。
+`listener.forwardX/Y/Z` 与 `upX/Y/Z` 的目标值。六个参数都用 `setTargetAtTime(目标, currentTime, 0.004)`
+平滑，节奏是每来一帧推一次。4 ms 是实测折中：25 Hz 姿态帧下，yaw 60° 的阶跃到 63% / 90% / 95%
+分别是 6.8 / 14.9 / 18.2 ms，20 ms 时是 20.9 / 47.7 / 60.8 ms；代价是匀速转头（90°/s）时
+帧间阶梯抖动的峰峰值从 1.2° 升到 2.7°。再降到 2 ms，抖动升到 3.4°，95% 响应只再快约 5 ms。
+数字是在 headless Chrome for Testing 里用页面侧 5 ms 采样 `__wsHead().forward` 量的，
+阶跃取 9 次中位、抖动取 3 次中位。
 
 只有 `AudioContext` 已经存在时才写 listener；没有 context 时只记住最近一帧，等 `ensureCtx`（媒体接入音频图时）
 再把这一帧补上。不会为了姿态去创建 `AudioContext`。`q: null` 把目标复位成 `(0,0,-1)` / `(0,1,0)`，同样走平滑。

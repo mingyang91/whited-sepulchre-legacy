@@ -119,7 +119,10 @@
        原生 host 送 [w,x,y,z] 四元数，坐标系 -Z 前、+Y 上。这里不推欧拉角：
        把 (0,0,-1) 与 (0,1,0) 用四元数旋出来，直接写 listener 的 forward / up。
        声像节点的位置仍由标签页方位决定，转头不会挪动声源，只会挪动听者。 */
-    const POSE_TAU = 0.02; // setTargetAtTime 的时间常数（秒）
+    // setTargetAtTime 的时间常数（秒）。4 ms 是实测折中（headless CfT，25 Hz 姿态帧，5 ms 采样
+    // listener.forward）：yaw 60° 阶跃的 95% 响应从 20 ms 的 61 ms 降到 18 ms；代价是匀速转头时
+    // 帧间阶梯抖动的峰峰值从 1.2° 升到 2.7°。再降到 2 ms 抖动升到 3.4°、响应只再快 5 ms。
+    const POSE_TAU = 0.004;
     const IDENTITY_BASIS = { q: [1, 0, 0, 0], forward: [0, 0, -1], up: [0, 1, 0] };
     const quatBasis = (raw) => {
         if (!Array.isArray(raw) || raw.length !== 4)
