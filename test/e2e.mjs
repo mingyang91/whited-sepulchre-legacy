@@ -121,4 +121,33 @@ export async function e2e(c, worker, check, port) {
   await c.send('Page.navigate', { url: url('www.b.test') }, A.sessionId);
   await sleep(700);
   check('标签 URL 变化后刷新图标（www.b.test 命中 b.test）', (await icon(ia)) === 'listed', await icon(ia));
+
+  /* ---------- 三连 Esc 与窗口全屏 ---------- */
+  await W(`chrome.storage.sync.get('tc.settings').then((o) => chrome.storage.sync.set({ 'tc.settings': { ...o['tc.settings'], escScope: 'current', mode: 'close' } }))`);
+  const winId = await W(`chrome.windows.create({ url: [${JSON.stringify(url('x.test'))}, ${JSON.stringify(url('y.test'))}] }).then((w) => w.id)`);
+  await sleep(1200);
+  await W(`chrome.windows.update(${winId}, { state: 'fullscreen' })`);
+  await sleep(500);
+  const { targetInfos } = await c.send('Target.getTargets');
+  const xt = targetInfos.find((t) => t.url === url('x.test'));
+  const { sessionId: X } = await c.send('Target.attachToTarget', { targetId: xt.targetId, flatten: true });
+  await W(`chrome.tabs.query({ windowId: ${winId} }).then((ts) => chrome.tabs.update(ts.find((t) => t.url.includes('x.test')).id, { active: true }))`);
+  const st0 = await W(`chrome.windows.get(${winId}).then((w) => w.state)`);
+  // 像人手一样按三次：按下后 120ms 松开。松开发给按下时的那个页面；
+  // 如果那时页面已经被关掉，松开就送不到（macOS 上切到别的标签时也一样会丢，见 NOTES.md）
+  const EscKey = { key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27 };
+  let lostUp = false;
+  for (let i = 0; i < 3; i++) {
+    await c.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...EscKey }, X);
+    await sleep(120);
+    try { await c.send('Input.dispatchKeyEvent', { type: 'keyUp', ...EscKey }, X); } catch { lostUp = true; }
+    await sleep(100);
+  }
+  await sleep(1700);   // 越过 Chrome 长按 Esc 的 1.5 秒，但早于兜底恢复的 2 秒
+  const st1 = await W(`chrome.windows.get(${winId}, { populate: true }).then((w) => ({ state: w.state, urls: w.tabs.map((t) => t.url || t.pendingUrl) }))`);
+  check('三连 Esc 关掉 x.test 后窗口仍保持全屏（未靠兜底恢复）',
+    st0 === 'fullscreen' && st1.state === 'fullscreen' && !st1.urls.some((u) => u.includes("x.test")), { st0, st1, lostUp });
+  await sleep(800);
+  const st2 = await W(`chrome.windows.get(${winId}).then((w) => w.state)`);
+  check('2 秒后窗口仍为全屏', st2 === 'fullscreen', st2);
 }
