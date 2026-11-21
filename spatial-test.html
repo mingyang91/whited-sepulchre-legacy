@@ -83,6 +83,13 @@ ol#blindHistory{margin:8px 0 0 20px;padding:0;font-size:14px}
     <button id="htRecenter">归零（recenter）</button>
     <button id="htSim">本地模拟转头</button>
   </div>
+  <div class="row">
+    <span class="muted">响应（把姿态写进听者朝向时的平滑）：</span>
+    <button id="htRespOld" class="resp">平滑（旧）</button>
+    <button id="htRespNew" class="resp on">跟手（新）</button>
+    <span class="muted">最近一次的时间常数 <b id="htTau">—</b> ms（最近 1 秒最小 <b id="htTauMin">—</b> ms）</span>
+  </div>
+  <p class="muted"><b>响应</b>决定应用姿态时的平滑强度，点一下立刻生效，正在播放的声音不用重启，所以你可以对着同一段转头动作来回切着比。<b>平滑（旧）</b>是固定 20 ms 的时间常数（走完 63% 要 20 ms、95% 要 60 ms）；<b>跟手（新，默认）</b>按目标朝向的变化速度自适应：转得快时降到约 4 ms，几乎不动时回到约 20 ms。也就是说，快速转头时它明显更快跟上，静止或只有传感器微抖时它和平滑档一样稳。</p>
   <p id="htStatus" class="muted">未连接 · 页面行为与没有头部追踪时一样</p>
   <p id="htNote" class="muted"></p>
   <div class="row">
@@ -95,6 +102,13 @@ ol#blindHistory{margin:8px 0 0 20px;padding:0;font-size:14px}
     <span>抖动 <b id="htJitter">—</b> ms</span>
     <span>延迟估计 <b id="htLatency">—</b> ms</span>
   </div>
+  <div class="row">
+    <span class="muted">Chrome 音频缓冲（点「开始」后才有数）：</span>
+    <span>baseLatency <b id="htBaseLat">—</b> ms</span>
+    <span>outputLatency <b id="htOutLat">—</b> ms</span>
+    <span>latencyHint <b id="htHint">—</b></span>
+  </div>
+  <p class="muted"><b>Chrome 音频缓冲</b>是浏览器把一个渲染块交到扬声器前必须留出的时间，这一段由浏览器和音频设备决定，页面只能读、改不了，也不在这一页的平滑里。<b>baseLatency</b> 是一次渲染到输出的内部缓冲，<b>outputLatency</b> 是它之外到扬声器的输出缓冲；两者相加就是哪怕其他环节都是零延迟也躲不掉的底。</p>
   <p class="muted"><b>归零</b>把点它的那一刻的朝向记为正前方，之后应用的是相对这个零点的朝向（<code>q0⁻¹ · q</code>），不用重启本机姿态程序就能重新对准。<b>延迟估计</b>取帧里的 <code>t</code> 与页面收到时刻之差，把最近约 20 秒里最小的那个差当作时钟差，再取当前差与它的差；它只反映单程传输，不是端到端音频延迟，而且要求两侧时钟走得一样快，所以标明是估计值。</p>
 </section>
 
@@ -361,6 +375,7 @@ function ensureCtx() {
   master.connect(analyser); analyser.connect(ctx.destination);
   setListener(ctx);
   startMeter();
+  updateBufferReadout();
   return ctx;
 }
 
@@ -368,8 +383,23 @@ function ensureCtx() {
 function startAudio() {
   const c = ensureCtx();
   if (c.state !== 'running' && c.resume) c.resume();
+  updateBufferReadout();
   setStatus('已启动 · AudioContext: ' + c.state + ' · ' + c.sampleRate + ' Hz · 模型 ' + model + ' · 音色 ' + kindLabel(kind));
   return c;
+}
+
+/* Chrome 的音频缓冲：建上下文时没有传 latencyHint，用的是浏览器默认（'interactive'）。
+ * baseLatency / outputLatency 由浏览器与音频设备决定，页面只读。 */
+const CTX_LATENCY_HINT = 'interactive';
+function updateBufferReadout() {
+  const put = function (id, v) { const el = $(id); if (el.textContent !== v) el.textContent = v; };
+  if (!ctx) { put('htBaseLat', '\u2014'); put('htOutLat', '\u2014'); put('htHint', '\u2014'); return; }
+  const bl = typeof ctx.baseLatency === 'number' ? ctx.baseLatency : null;
+  const ol = typeof ctx.outputLatency === 'number' ? ctx.outputLatency : null;
+  const hint = ('latencyHint' in ctx) ? ctx.latencyHint : CTX_LATENCY_HINT;
+  put('htBaseLat', bl === null ? '\u2014' : (bl * 1000).toFixed(2));
+  put('htOutLat', ol === null ? '\u2014' : (ol * 1000).toFixed(2));
+  put('htHint', String(hint));
 }
 
 function kindLabel(k) {
@@ -515,6 +545,7 @@ const HT = {
   ws: null, url: 'ws://127.0.0.1:8765', connected: false, buf: '',
   latestQ: null, latestEuler: null, lastSource: null, bad: 0,
   q0: null, applied: [1, 0, 0, 0], forward: [0, 0, -1], up: [0, 1, 0], scheduled: null,
+  smooth: 'new', tau: null, lastApplyAt: 0, tauLog: [],
   sim: false, simT0: 0, simSeq: 0, raf: null,
   stat: { times: [], arrivals: [], offsets: [], lastArrival: 0, frames: 0 }
 };
@@ -558,8 +589,19 @@ function htRecompute() {
   HT.applied = HT.q0 ? qNorm(qMul(qConj(HT.q0), HT.latestQ)) : qNorm(HT.latestQ);
 }
 
-/* 把朝向写进当前 AudioContext 的 AudioListener，用 setTargetAtTime 平滑（时间常数 0.02 秒） */
-function htApply() {
+/* 平滑时间常数。平滑（旧）档固定 20 ms；跟手（新）档按目标朝向的角速度自适应：
+ * 转得快用小常数（跟手），几乎不动用大常数（压掉姿态传感器的抖动）。
+ * dt 夹在 8–50 ms，免得突发帧或长时间空档把角速度算飞。 */
+const SMOOTH_OLD = 0.02, SMOOTH_MIN = 0.004, SMOOTH_MAX = 0.02, OMEGA_REF = 3.0;
+function smoothTau(dChord, dtSec) {
+  if (HT.smooth === 'old') return SMOOTH_OLD;
+  const dt = Math.min(0.05, Math.max(0.008, dtSec));
+  const omega = dChord / dt;   /* 目标朝向的角速度，rad/s */
+  return SMOOTH_MIN + (SMOOTH_MAX - SMOOTH_MIN) * Math.exp(-omega / OMEGA_REF);
+}
+
+/* 把朝向写进当前 AudioContext 的 AudioListener，用 setTargetAtTime 平滑，时间常数由 smoothTau 选 */
+function htApply(nowMs) {
   HT.forward = qRotate(HT.applied, [0, 0, -1]);
   HT.up = qRotate(HT.applied, [0, 1, 0]);
   if (!ctx || !ctx.listener) return;
@@ -568,13 +610,22 @@ function htApply() {
   const s = HT.scheduled;
   if (s && Math.abs(s[0] - f[0]) < 2e-4 && Math.abs(s[1] - f[1]) < 2e-4 && Math.abs(s[2] - f[2]) < 2e-4 &&
       Math.abs(s[3] - u[0]) < 2e-4 && Math.abs(s[4] - u[1]) < 2e-4 && Math.abs(s[5] - u[2]) < 2e-4) return;
+  const now = nowMs === undefined ? performance.now() : nowMs;
+  /* 目标朝向相对上一次写下去的目标走了多远（弦长）；还没写过（刚接管或刚归零）按整段算 */
+  const dChord = s ? Math.hypot(f[0] - s[0], f[1] - s[1], f[2] - s[2]) : 2;
+  HT.tau = smoothTau(dChord, HT.lastApplyAt ? (now - HT.lastApplyAt) / 1000 : 0.008);
+  HT.lastApplyAt = now;
+  /* 留最近 1 秒的时间常数，界面上给出这段里最小的那个，让自适应的降档看得见 */
+  HT.tauLog.push([now, HT.tau]);
+  const cut = now - 1000;
+  while (HT.tauLog.length && HT.tauLog[0][0] < cut) HT.tauLog.shift();
   const t = ctx.currentTime;
-  l.forwardX.setTargetAtTime(f[0], t, 0.02);
-  l.forwardY.setTargetAtTime(f[1], t, 0.02);
-  l.forwardZ.setTargetAtTime(f[2], t, 0.02);
-  l.upX.setTargetAtTime(u[0], t, 0.02);
-  l.upY.setTargetAtTime(u[1], t, 0.02);
-  l.upZ.setTargetAtTime(u[2], t, 0.02);
+  l.forwardX.setTargetAtTime(f[0], t, HT.tau);
+  l.forwardY.setTargetAtTime(f[1], t, HT.tau);
+  l.forwardZ.setTargetAtTime(f[2], t, HT.tau);
+  l.upX.setTargetAtTime(u[0], t, HT.tau);
+  l.upY.setTargetAtTime(u[1], t, HT.tau);
+  l.upZ.setTargetAtTime(u[2], t, HT.tau);
   HT.scheduled = [f[0], f[1], f[2], u[0], u[1], u[2]];
 }
 
@@ -583,6 +634,7 @@ function htResetListener() {
   HT.applied = [1, 0, 0, 0];
   HT.forward = [0, 0, -1];
   HT.up = [0, 1, 0];
+  HT.tau = null; HT.lastApplyAt = 0; HT.tauLog = [];   /* 下次应用按「刚接管」处理，别拿旧的时间差 */
   if (ctx) setListener(ctx);
 }
 function htResetStats() { HT.stat = { times: [], arrivals: [], offsets: [], lastArrival: 0, frames: 0 }; }
@@ -609,6 +661,9 @@ function htFrame(f, source) {
     st.offsets.push(now / 1000 - f.t);
     if (st.offsets.length > 600) st.offsets.shift();
   }
+  /* 帧一到就写听者朝向，不等下一次 requestAnimationFrame：
+     60 Hz 下省掉平均约 8 ms、最多 16.7 ms 的量化延迟（帧率越低越省） */
+  htApply(now);
 }
 
 /* 状态显示：帧率、到达间隔抖动、延迟估计（估计值，见页面说明） */
@@ -616,7 +671,7 @@ function htReadout() {
   const st = HT.stat, now = performance.now();
   /* 没在连接也没在模拟时，帧率/抖动/延迟留着上一次的数字只会误导，一律回到空 */
   if (!htActive()) {
-    ['htFps', 'htJitter', 'htLatency', 'htYaw', 'htPitch', 'htRoll'].forEach(function (id) {
+    ['htFps', 'htJitter', 'htLatency', 'htYaw', 'htPitch', 'htRoll', 'htTau', 'htTauMin'].forEach(function (id) {
       $(id).textContent = '\u2014';
     });
     return;
@@ -637,6 +692,11 @@ function htReadout() {
   $('htFps').textContent = fps ? String(fps) : '\u2014';
   $('htJitter').textContent = jit === null ? '\u2014' : jit.toFixed(1);
   $('htLatency').textContent = lat === null ? '\u2014' : lat.toFixed(1);
+  $('htTau').textContent = HT.tau === null ? '\u2014' : (HT.tau * 1000).toFixed(1);
+  let tmin = null;
+  for (let i = 0; i < HT.tauLog.length; i++) if (tmin === null || HT.tauLog[i][1] < tmin) tmin = HT.tauLog[i][1];
+  $('htTauMin').textContent = tmin === null ? '\u2014' : (tmin * 1000).toFixed(1);
+  updateBufferReadout();
   const e = HT.latestEuler;
   $('htYaw').textContent = e && e.yaw !== null ? e.yaw.toFixed(1) : '\u2014';
   $('htPitch').textContent = e && e.pitch !== null ? e.pitch.toFixed(1) : '\u2014';
@@ -723,6 +783,17 @@ function htDisconnect() {
   htNote('');
 }
 
+/* 响应档：平滑（旧）= 固定 20 ms；跟手（新，默认）= 按角速度自适应 */
+function htSetResponse(mode) {
+  HT.smooth = mode === 'old' ? 'old' : 'new';
+  $('htRespOld').classList.toggle('on', HT.smooth === 'old');
+  $('htRespNew').classList.toggle('on', HT.smooth === 'new');
+  HT.lastApplyAt = 0;   /* 换档后重新起算，别拿上一档的时间差 */
+  HT.tauLog = [];
+  htApply();            /* 立刻按新常数重排一次，正在转的头马上有感 */
+  htReadout();
+}
+
 function htRecenter() {
   if (!HT.latestQ) { htNote('归零失败：还没有收到姿态帧'); return; }
   HT.q0 = HT.latestQ.slice();
@@ -765,6 +836,7 @@ function startMeter() {
     for (let i = 0; i < buf.length; i++) s += buf[i] * buf[i];
     const lvl = Math.min(1, Math.sqrt(s / buf.length) * 6);
     bar.style.width = (lvl * 100).toFixed(1) + '%';
+    updateBufferReadout();   /* baseLatency/outputLatency 要等音频设备回报后才有值，持续刷新 */
     meterRAF = requestAnimationFrame(tick);
   };
   if (!meterRAF) meterRAF = requestAnimationFrame(tick);
@@ -776,6 +848,8 @@ $('htConnect').addEventListener('click', htConnect);
 $('htDisconnect').addEventListener('click', htDisconnect);
 $('htRecenter').addEventListener('click', htRecenter);
 $('htSim').addEventListener('click', htToggleSim);
+$('htRespOld').addEventListener('click', function () { htSetResponse('old'); });
+$('htRespNew').addEventListener('click', function () { htSetResponse('new'); });
 
 document.querySelectorAll('button.pos').forEach(function (b) {
   b.addEventListener('click', function () {
@@ -862,6 +936,17 @@ window.__sa = {
       model: model, kind: kind
     };
   },
+  /* Chrome 音频缓冲（只读）：baseLatency / outputLatency / latencyHint */
+  buffer: function () {
+    if (!ctx) return { ctxState: 'none' };
+    return {
+      baseLatency: typeof ctx.baseLatency === 'number' ? ctx.baseLatency : null,
+      outputLatency: typeof ctx.outputLatency === 'number' ? ctx.outputLatency : null,
+      latencyHint: ('latencyHint' in ctx) ? ctx.latencyHint : CTX_LATENCY_HINT,
+      hasLatencyHintProp: ('latencyHint' in ctx),
+      sampleRate: ctx.sampleRate, state: ctx.state
+    };
+  },
   /* 头部追踪：自动化验证用 */
   headTracking: {
     connect: function (url) { if (url) $('htUrl').value = url; htConnect(); },
@@ -872,6 +957,20 @@ window.__sa = {
       if (want !== HT.sim) htToggleSim();
       return HT.sim;
     },
+    /* 测试用：把一帧姿态按与本机姿态源完全相同的路径喂进页面（htFrame → 立刻写听者），
+       返回帧到达时刻（performance.now()，毫秒）。不建连接、不改连接状态。 */
+    inject: function (frame) { htFrame(frame, 'ws'); return performance.now(); },
+    /* 当前响应档，与上一次写进听者时用的时间常数 */
+    response: function () {
+      let tmin = null;
+      for (let i = 0; i < HT.tauLog.length; i++) if (tmin === null || HT.tauLog[i][1] < tmin) tmin = HT.tauLog[i][1];
+      return {
+        mode: HT.smooth, tauMs: HT.tau === null ? null : HT.tau * 1000,
+        tauMin1sMs: tmin === null ? null : tmin * 1000,
+        lastApplyAt: HT.lastApplyAt, scheduled: HT.scheduled, forward: HT.forward
+      };
+    },
+    setResponse: function (mode) { htSetResponse(mode); return HT.smooth; },
     /* 姿态与最终写进听者的朝向（我们自己算的那一份） */
     pose: function () {
       return {
