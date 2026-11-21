@@ -91,30 +91,42 @@ SHA-256 的前 32 个十六进制字符，再把 0–f 映射成 a–p。之后�
 听感上的代价和边界写在 [NOTES.md](NOTES.md) 的「已知问题」一节，动手听之前建议先看那里的 HRTF 音色与宽度说明，
 以及「macOS 与 AirPods 的前置条件」。
 
-### 一次性准备：构建原生程序、装 host、开开关
-
-**1. 构建原生程序。** 只在第一次或改了 `native/` 的源码后需要。需要 macOS 14 以上和命令行工具（缺了就 `xcode-select --install`）。
+### 安装：一条命令，加 Chrome 里的两步
 
 ```sh
-cd native && ./build.sh        # 产出 native/build/probe，Info.plist 已嵌入
+./native/install.sh            # 想先看它要做什么：./native/install.sh --dry-run
 ```
 
-`./build.sh selftest` 另外编出 `build/ws-selftest` 并跑 50 项 WebSocket 自检。
+这条命令做三件事。第一，`native/build/probe` 还没有编译、或者比 `main.swift`、`websocket.swift`、`Info.plist` 旧时，调用 `native/build.sh` 编译；已是最新就跳过。第二，按脚本自己所在的位置算出包装脚本 `native/whited-sepulchre-probe-host` 的绝对路径，生成 host 清单。第三，把清单写到 `~/Library/Application Support/Google/Chrome/NativeMessagingHosts/com.whitedsepulchre.spatial_probe.json`，再按 JSON 解析回来核对 `name`、`path`、`type`、`allowed_origins`，并打印写入的路径和完整内容。
 
-**2. 装 host 清单。** 扩展不会替你写这份文件，也不会替你启动程序。
+重复运行是安全的：内容相同时它报「已是最新」，不重写；仓库搬了位置就重跑一次。编译需要 macOS 14 以上和命令行工具，缺了脚本会停下并提示 `xcode-select --install`。`./native/build.sh selftest` 另外编出 `build/ws-selftest` 并跑 50 项 WebSocket 自检。
+
+清单的 `path` 指向包装脚本而不是 `probe` 本身，因为 Chrome 拉起 host 时不传自定义参数，`--no-audio --head-tracking motion --pose native` 这些开关由包装脚本带上。`allowed_origins` 是固定的扩展 ID `lpchajlokhmnppgnancdkbfehhkfmkeh`。
+
+剩下两步在 Chrome 里做。
+
+**1. 重载扩展。** 打开 `chrome://extensions`，对本仓库那一条点「重新加载」。Chrome 里加载的还是更新之前的代码时需要这一步；清单不用重载就生效，Chrome 每次连接 host 都重新读它。这一步脚本做不了：让一个已加载的扩展重新加载的接口是 `chrome.runtime.reload()`，只能由扩展自己的代码调用，而需要重载的正是那份旧代码。从 Chrome 外面要做到这件事，得让 Chrome 带着远程调试端口启动，或者模拟鼠标去点，两样都比手点一下麻烦。
+
+**2. 勾开关。** 打开扩展的弹窗，勾上「头部追踪（需要本机程序）」；它默认关，勾上后后台才去连 host。第一次真正读取 AirPods 姿态时，系统会弹「运动与健身」授权。这一步脚本也做不了：开关存在扩展自己的 `chrome.storage.sync` 里（键 `tc.settings`），只有扩展的代码能读写。
+
+装好后可以这样确认，`install.sh` 结束时也会打印这两条的完整路径版本：
 
 ```sh
-cp native/com.whitedsepulchre.spatial_probe.json.example \
-   "$HOME/Library/Application Support/Google/Chrome/NativeMessagingHosts/com.whitedsepulchre.spatial_probe.json"
+native/build/probe --no-audio --pose stdout --sim-motion   # 程序本身能跑：合成姿态，不触发授权，Ctrl-C 结束
+pgrep -fl native/build/probe                               # 勾上开关后有输出，说明 Chrome 已经拉起 host
 ```
 
-然后把清单里的 `path` 改成 `<仓库的绝对路径>/native/whited-sepulchre-probe-host`。它必须指向包装脚本，不能直接指向 `probe`：Chrome 拉起 host 时不传自定义参数，包装脚本才带上 `--no-audio --head-tracking motion --pose native` 这些开关。`allowed_origins` 已经写死为扩展 ID `lpchajlokhmnppgnancdkbfehhkfmkeh`，不要改。Chrome for Testing 用 `Google/ChromeForTesting/NativeMessagingHosts/`；文件名必须与 `name` 一致。
+没有 AirPods 也可以先把链路走通：把已装清单里的 `path` 手工改成 `<仓库的绝对路径>/tools/sim-pose.mjs`（已可执行，40 Hz 正弦 yaw）。它不碰 CoreMotion、不触发授权，只适合核对数值，不能代替真实听感。之后重跑 `./native/install.sh` 会把 `path` 改回包装脚本，并打印两份内容的差异。
 
-没有 AirPods 也可以先把链路走通：把 `path` 指向 `tools/sim-pose.mjs`（已可执行，40 Hz 正弦 yaw）。它不碰 CoreMotion、不触发授权，只适合核对数值，不能代替真实听感。
+### 为什么要往固定目录写一个文件
 
-**3. 重载扩展。** 打开 `chrome://extensions`，对本仓库那一条点重载。`native/`、`tools/` 这些目录不影响扩展加载，`manifest.json` 不用改。
+Chrome 只从固定位置读 host 清单：用户级是 `~/Library/Application Support/Google/Chrome/NativeMessagingHosts/`，系统级是 `/Library/Google/Chrome/NativeMessagingHosts/`。扩展调用 `connectNative('com.whitedsepulchre.spatial_probe')` 时，Chrome 到这两处找同名的 `.json`，核对 `allowed_origins` 里有没有这个扩展，再启动 `path` 指向的程序。
 
-**4. 勾开关。** 弹窗里的空间音频开关默认打开；下面一行「头部追踪（需要本机程序）」默认关，勾上后后台才会去连 host。第一次真正读取 AirPods 姿态时，系统会弹「运动与健身」授权。
+登记 host 的办法只有这一个。扩展 API 里没有注册 host 的方法；扩展也没有往任意路径写文件的权限，这个目录在它够得着的范围之外。Chrome 没有启动参数能另外指定清单的位置，用户级目录只是跟着 `--user-data-dir` 走（`<user-data-dir>/NativeMessagingHosts/`，本仓库的自动测试就用临时 profile 走这条路）。
+
+这是一道安全边界。host 是不受浏览器沙箱限制的本机程序；如果扩展能自己登记 host，装上一个扩展就等于允许它运行本机任意可执行文件。现在哪个本机程序可以被拉起、允许哪个扩展来连，都由本机这一侧写下的清单决定。
+
+所以「写一个文件到那个目录」这一步省不掉。能省掉的是算路径和手工编辑，这部分现在由 `install.sh` 做。别的 Chrome 版本读各自的目录（Chrome for Testing、Chromium、Canary 等），`install.sh` 只写正式版 Chrome 的那一个，其余的位置见 [native/README.md](native/README.md)。
 
 ### 戴耳机听
 
@@ -142,13 +154,14 @@ native/build/probe --no-audio --pose ws --sim-motion               # 合成轨�
 ### 撤掉
 
 1. 弹窗里取消「头部追踪」：后台立刻断开 host，页面把 listener 复位到正前方。关掉空间音频开关则所有标签页回到普通立体声。
-2. 删清单：
+2. 删清单，并结束还在跑的 host：
 
    ```sh
-   rm "$HOME/Library/Application Support/Google/Chrome/NativeMessagingHosts/com.whitedsepulchre.spatial_probe.json"
+   ./native/uninstall.sh --kill      # 想先看它要做什么：加 --dry-run
    ```
 
-3. 若 host 还在跑：`pkill -f sim-pose.mjs`，或 `pkill -f native/build/probe`。
+   不带 `--kill` 时只删清单，并列出还在跑的进程。`--kill` 只结束以本仓库 `native/build/probe` 运行的进程，别的目录下的 probe 不动。
+3. 用的是模拟姿态源时：`pkill -f sim-pose.mjs`。
 4. 授权：系统设置 → 隐私与安全性 → 运动与健身，关掉 probe（或弹窗里显示的那个名字）。`tccutil reset Motion` 会重置所有程序在这项权限上的记录，这一步没有实测过。
 
 ### 边界与细节

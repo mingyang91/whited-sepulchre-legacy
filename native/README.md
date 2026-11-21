@@ -212,8 +212,10 @@ node -e 'const ws = new WebSocket("ws://127.0.0.1:8765/"); ws.onmessage = e => c
 
 ## 和扩展对接（Native Messaging）
 
-Chrome 侧要做的都在这一节。**清单没有替你注册**，需要时照下面放。`path` 指向包装脚本而不是 `probe`
-本身，因为 Chrome 拉起 host 时不会传自定义参数。
+顶层 README 的 `./native/install.sh` 一条命令做完这一节的第 1 到第 3 步：需要时编译，按脚本所在位置算出
+包装脚本的绝对路径，把清单写进正式版 Chrome 的用户级目录并校验。`./native/install.sh --dry-run` 只打印
+步骤和清单的完整内容，不落盘。下面是它写的东西和每个字段的规则，排错或给别的 Chrome 版本手工安装时用。
+`path` 指向包装脚本而不是 `probe` 本身，因为 Chrome 拉起 host 时不会传自定义参数。
 
 1. **包装脚本**（仓库里已有）：`native/whited-sepulchre-probe-host`，内容是
 
@@ -224,8 +226,8 @@ Chrome 侧要做的都在这一节。**清单没有替你注册**，需要时照
    它只启动姿态流（不出声、不读键盘），`--pose-rate 30` 是发送间隔下限：AirPods 约 25 Hz，40 ms 一帧不会
    被丢；万一样本更密，压到最多约 30 帧/秒，避免把 Native Messaging 塞满。
 
-2. **清单模板**：`native/com.whitedsepulchre.spatial_probe.json.example`（仓库里唯一一份）。去掉
-   `.example`，把 `path` 改成上一步的绝对路径：
+2. **清单内容**由 `install.sh` 生成，仓库里没有另存的模板。`./native/install.sh --dry-run` 打印出来的
+   就是完整内容，`path` 是本机的绝对路径：
 
    ```json
    {
@@ -239,21 +241,24 @@ Chrome 侧要做的都在这一节。**清单没有替你注册**，需要时照
 
    - `name`：只能是小写字母、数字、下划线、点，点不能出现在开头/结尾，也不能连着两个点；要和扩展里
      `connectNative()` 的参数逐字相同。
-   - `path`：必须是**绝对路径**，指向包装脚本（要可执行）。换目录或移动仓库后这个路径要跟着改。
+   - `path`：必须是**绝对路径**，指向包装脚本（要可执行）。换目录或移动仓库后重跑一次 `install.sh`。
    - `type`：只有 `stdio` 这一个值。
    - `allowed_origins`：本仓库扩展的 ID 固定为 `lpchajlokhmnppgnancdkbfehhkfmkeh`（由 `manifest.json`
      里固定的 `key` 算出，不受目录影响），不能带通配符。
 
-3. **放到用户级清单目录**（文件名必须与 `name` 一致）：
+3. **放到用户级清单目录**（文件名必须与 `name` 一致）。`install.sh` 写的是正式版 Chrome 的这一个：
 
    ```
    ~/Library/Application Support/Google/Chrome/NativeMessagingHosts/com.whitedsepulchre.spatial_probe.json
    ```
 
-   Chrome for Testing 用 `~/Library/Application Support/Google/ChromeForTesting/NativeMessagingHosts/`，
-   Chromium 用 `~/Library/Application Support/Chromium/NativeMessagingHosts/`，系统级目录是
-   `/Library/Google/Chrome/NativeMessagingHosts/`。路径与字段以 Chrome 官方文档为准：
-   <https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging>。
+   别的版本各读各的目录，要用就把 `--dry-run` 打印的内容手工存过去。Chromium 用
+   `~/Library/Application Support/Chromium/NativeMessagingHosts/`，系统级目录是
+   `/Library/Google/Chrome/NativeMessagingHosts/`。用户级目录的规则是 `<user-data-dir>/NativeMessagingHosts/`，
+   所以带 `--user-data-dir` 启动的 Chrome 读的是那个 profile 目录下的同名子目录。Chrome for Testing 的位置
+   有两个说法：官方文档写 `~/Library/Application Support/Google/ChromeForTesting/NativeMessagingHosts/`，
+   Chromium 源码里它的默认 profile 目录是 `Google/Chrome for Testing`；哪一个生效没有实测。路径与字段以
+   Chrome 官方文档为准：<https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging>。
 
 4. **重载并打开**：在 `chrome://extensions` 重新加载扩展，打开弹窗勾上「头部追踪（需要本机程序）」。
    弹窗显示已开启；页面连上 host 后，转头应能听到声源留在原位。扩展侧 `manifest.json` 里要声明
@@ -277,18 +282,18 @@ Chrome 把 native messaging 的失败写进自己的错误日志：
 ### 撤销
 
 1. 弹窗里取消「头部追踪」：后台立刻断开 host，并让所有页面把 listener 复位到正前方。
-2. 删掉清单文件：
+2. 删掉清单文件，并结束还在跑的 host：
 
    ```
-   rm ~/Library/Application\ Support/Google/Chrome/NativeMessagingHosts/com.whitedsepulchre.spatial_probe.json
+   ./native/uninstall.sh --kill
    ```
 
-   删完扩展里的 `connectNative` 会立刻失败（`chrome.runtime.lastError` 里是找不到 host 之类）。
+   删完扩展里的 `connectNative` 会立刻失败（`chrome.runtime.lastError` 里是找不到 host 之类）。不带
+   `--kill` 时只删清单并列出还在跑的进程；`--kill` 只结束以本仓库 `native/build/probe` 运行的进程，
+   `--dry-run` 只打印不动手。
 
-3. 若 host 还在跑，结束它：按它的退出键，或 `kill`。
-
-这个程序没有写注册表、没有装 LaunchAgent、没有改 Chrome 的其它配置，所以除了这份 json 和仓库里的
-`build/probe`，没有别的东西要清。
+`install.sh` 只写这一份 json，没有写注册表、没有装 LaunchAgent、没有改 Chrome 的其它配置，所以除了这份
+json 和仓库里的 `build/probe`，没有别的东西要清。
 
 ## 已知的边界
 
