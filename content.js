@@ -1,0 +1,88 @@
+"use strict";
+(() => {
+    // 扩展被重新加载/更新后，页面里旧 content script 的 chrome.* 调用会同步抛错。
+    // 一旦出现这类错误就把通道判死，后续什么都别再试。
+    let dead = false;
+    // 把扩展版本号写进 DOM（跨 world 共享），排查“页面里跑的是哪个构建”用得上
+    try {
+        document.documentElement.dataset.wsVersion = chrome.runtime.getManifest().version;
+    }
+    catch {
+        dead = true;
+    }
+    /* ================= 三连 Esc ================= */
+    if (window.top === window) {
+        const MAX_GAP = 600; // 相邻两次 Esc 的最大间隔（ms）
+        let hits = 0;
+        let last = 0;
+        addEventListener('keydown', (e) => {
+            if (dead || e.key !== 'Escape')
+                return;
+            // 只观察，不拦默认行为：站点的 Esc 照常工作
+            const now = Date.now();
+            hits = now - last < MAX_GAP ? hits + 1 : 1;
+            last = now;
+            if (hits < 3)
+                return;
+            hits = 0;
+            try {
+                chrome.runtime.sendMessage({ type: 'collapse', host: location.hostname }, (res) => {
+                    const err = chrome.runtime.lastError;
+                    document.documentElement.dataset.tcResult = JSON.stringify(res === undefined ? { ok: false, error: err ? err.message : 'no-response' } : res);
+                });
+            }
+            catch {
+                dead = true;
+            }
+        }, true);
+    }
+    /* ================= 响度心跳中继：页面 -> chrome.storage -> 页面 =================
+       MAIN world 拿不到 chrome.storage，isolated world 负责落盘和回灌，
+       这样不同域名的标签页也能互相看见（storage 是全站共享的，不按 origin 隔离）。 */
+    const KEY = 'lc:board';
+    const readBoard = async () => {
+        const o = await chrome.storage.local.get({ [KEY]: {} });
+        const raw = o[KEY];
+        return raw !== null && typeof raw === 'object' ? raw : {};
+    };
+    const push = (board) => {
+        try {
+            window.postMessage({ __tc: 'board', board }, '*');
+        }
+        catch { /* 页面已卸载 */ }
+    };
+    window.addEventListener('message', (e) => {
+        if (dead || e.source !== window)
+            return;
+        const d = e.data;
+        if (!d || d.__tc !== 'beat' || typeof d.id !== 'string')
+            return;
+        readBoard().then((board) => {
+            const now = Date.now();
+            for (const k of Object.keys(board)) {
+                if (now - (board[k]?.ts ?? 0) > 5000)
+                    delete board[k];
+            }
+            board[d.id] = {
+                id: d.id,
+                db: typeof d.db === 'number' ? d.db : -100,
+                ts: typeof d.ts === 'number' ? d.ts : now,
+                ...(typeof d.playing === 'number' ? { playing: d.playing } : {}),
+            };
+            return chrome.storage.local.set({ [KEY]: board });
+        }).catch(() => { dead = true; });
+    });
+    try {
+        chrome.storage.onChanged.addListener((changes, area) => {
+            const change = changes[KEY];
+            if (area === 'local' && change) {
+                const next = change.newValue;
+                push(next !== null && typeof next === 'object' ? next : {});
+            }
+        });
+        readBoard().then(push).catch(() => { dead = true; });
+    }
+    catch {
+        dead = true;
+    }
+})();

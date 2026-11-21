@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh">
+<meta charset="utf-8">
+<title>whited sepulchre</title>
+<style>
+  body{margin:0;width:290px;padding:12px;font:12px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace;background:#161616;color:#ddd}
+  h1{font-size:12px;font-weight:600;color:#9a9a9a;margin:0 0 6px}
+  textarea{width:100%;box-sizing:border-box;height:98px;background:#0e0e0e;color:#ddd;border:1px solid #333;border-radius:4px;padding:6px;font:inherit;resize:vertical}
+  label{display:flex;gap:6px;align-items:center;margin:4px 0}
+  button{margin-top:10px;width:100%;padding:6px;background:#2b8f5e;border:0;border-radius:4px;color:#fff;font:inherit;cursor:pointer}
+  #msg{margin-top:6px;height:16px;color:#7c7}
+  .hint{color:#666;margin-top:4px}
+</style>
+<h1>站点补丁域名（离焦守卫 + 网页全屏）</h1>
+<textarea id="hosts" spellcheck="false" placeholder="每行一个域名，例如 pornhub.com"></textarea>
+<div class="hint">子域名自动包含，www. 前缀可写可不写</div>
+<h1 style="margin-top:12px">三连 Esc 折叠范围</h1>
+<label><input type="radio" name="scope" value="current"> 当前页面域名</label>
+<label><input type="radio" name="scope" value="list"> 仅列表中的域名</label>
+<h1 style="margin-top:12px">三连 Esc 动作</h1>
+<label><input type="radio" name="mode" value="close"> 关闭整组（可恢复）</label>
+<label><input type="radio" name="mode" value="collapse"> 折叠整组</label>
+<button id="save">保存</button>
+<button id="restore" style="background:#2b5f8f;margin-top:6px">恢复上次收起</button>
+<div id="msg"></div>
+<script src="popup.js"></script>

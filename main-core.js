@@ -1,0 +1,311 @@
+"use strict";
+(() => {
+    if (window.top !== window)
+        return;
+    /* ================= 1. 媒体注册表（游离的 new Audio() 也能暂停） ================= */
+    const media = new Set();
+    const nativePlay = HTMLMediaElement.prototype.play;
+    HTMLMediaElement.prototype.play = function () {
+        media.add(this);
+        attach(this);
+        return nativePlay.call(this);
+    };
+    const allMedia = () => document.querySelectorAll('video,audio');
+    const scanMedia = () => { for (const m of allMedia())
+        media.add(m); };
+    if (document.readyState === 'complete')
+        scanMedia();
+    else
+        window.addEventListener('load', scanMedia, { once: true });
+    window.__tcPause = () => {
+        let n = 0;
+        for (const m of media)
+            if (!m.paused) {
+                m.pause();
+                n++;
+            }
+        for (const m of allMedia())
+            if (!m.paused) {
+                m.pause();
+                n++;
+            }
+        return n;
+    };
+    /* ================= 2. 响度自适应 ================= */
+    const CFG = {
+        targetDb: -24,
+        tickMs: 100,
+        expireMs: 2000,
+        silentDb: -60,
+        holdMs: 1500, // 掉到静音后状态保持多久：防止安静段落把面板闪掉
+        minGain: 0.08,
+        maxBoost: 2,
+    };
+    const attached = new Map();
+    const peers = new Map();
+    const myId = (crypto.randomUUID && crypto.randomUUID()) ||
+        Math.random().toString(36).slice(2) + Date.now().toString(36);
+    let ctx = null;
+    let limiter = null;
+    let myDb = -100;
+    let shownDb = -100;
+    let lastTarget = 1;
+    let lastCount = 0;
+    let audioUntil = 0;
+    let countUntil = 0;
+    // 收到任何一路心跳都走这里：响度掉下去时把“可听”状态保持 holdMs，避免行和计数抖
+    const learn = (entry) => {
+        if (!entry.id || entry.id === myId)
+            return;
+        const now = Date.now();
+        const prev = peers.get(entry.id);
+        const audible = entry.playing !== undefined ? entry.playing === 1 : entry.db > CFG.silentDb;
+        peers.set(entry.id, {
+            ...entry,
+            lastDb: audible ? entry.db : prev?.lastDb ?? entry.db,
+            audibleUntil: audible ? now + CFG.holdMs : prev?.audibleUntil ?? 0,
+        });
+    };
+    // 同源快通道
+    const bc = new BroadcastChannel('loudness-coord');
+    bc.onmessage = (e) => learn(e.data);
+    // 跨站慢通道：MAIN world 没有 chrome.storage，交给 isolated 的 content.js 落盘再回灌
+    const post = (msg) => {
+        try {
+            window.postMessage(msg, '*');
+        }
+        catch { /* 页面卸载中 */ }
+    };
+    window.addEventListener('message', (e) => {
+        if (e.source !== window)
+            return;
+        const d = e.data;
+        if (!d || d.__tc !== 'board' || !d.board)
+            return;
+        for (const v of Object.values(d.board))
+            if (v && typeof v.ts === 'number')
+                learn(v);
+    });
+    const ensureCtx = () => {
+        if (ctx)
+            return ctx;
+        const c = new AudioContext({ latencyHint: 'interactive' });
+        const lim = c.createDynamicsCompressor();
+        lim.threshold.value = -3;
+        lim.knee.value = 0;
+        lim.ratio.value = 20;
+        lim.attack.value = 0.003;
+        lim.release.value = 0.25;
+        lim.connect(c.destination);
+        ctx = c;
+        limiter = lim;
+        return c;
+    };
+    // 跨域且无 CORS 的媒体一进音频图就会静音，所以只接管同源 / blob / data / 显式 CORS 的媒体
+    const eligible = (el) => {
+        const cs = el.currentSrc || el.src;
+        if (!cs)
+            return false;
+        if (/^(blob|data):/.test(cs))
+            return true;
+        if (el.crossOrigin === 'anonymous' || el.crossOrigin === 'use-credentials')
+            return true;
+        try {
+            return new URL(cs, location.href).origin === location.origin;
+        }
+        catch {
+            return false;
+        }
+    };
+    const attach = (el) => {
+        if (attached.has(el) || !eligible(el))
+            return;
+        const c = ensureCtx();
+        const lim = limiter;
+        if (!lim)
+            return; // ensureCtx 必定建好 limiter，这里只是让类型收窄
+        let src;
+        try {
+            src = c.createMediaElementSource(el);
+        }
+        catch {
+            return;
+        }
+        const an = c.createAnalyser();
+        an.fftSize = 2048;
+        const gain = c.createGain();
+        gain.gain.value = 1;
+        src.connect(an);
+        an.connect(gain);
+        gain.connect(lim);
+        attached.set(el, { an, gain, buf: new Float32Array(an.fftSize), last: 1 });
+    };
+    const tick = () => {
+        if (!ctx)
+            return;
+        let best = -100;
+        let playing = false;
+        for (const [el, rec] of attached) {
+            if (el.paused || el.ended)
+                continue;
+            playing = true;
+            rec.an.getFloatTimeDomainData(rec.buf);
+            let sum = 0;
+            for (const v of rec.buf)
+                sum += v * v;
+            const rms = Math.sqrt(sum / rec.buf.length);
+            const db = rms > 0 ? 20 * Math.log10(rms) : -100;
+            if (db > best)
+                best = db;
+        }
+        myDb = best;
+        shownDb = Math.max(myDb, shownDb - 8); // 峰值保持，每 tick 衰减 8 dB
+        const now = Date.now();
+        const beat = { id: myId, db: myDb, ts: now, playing: playing ? 1 : 0 };
+        bc.postMessage(beat);
+        post({ __tc: 'beat', ...beat });
+        // 是否“参与均衡”看的是播放状态，不是瞬时电平：安静段落不该被当成没在播
+        if (playing)
+            audioUntil = now + CFG.holdMs;
+        let count = now < audioUntil ? 1 : 0;
+        for (const [k, v] of peers) {
+            if (now - v.ts > CFG.expireMs) {
+                peers.delete(k);
+                continue;
+            }
+            if (now < (v.audibleUntil ?? 0))
+                count++;
+        }
+        if (count >= 2)
+            countUntil = now + CFG.holdMs;
+        lastCount = count;
+        let target = 1;
+        if (count >= 2 && playing) {
+            const tDb = CFG.targetDb - 10 * Math.log10(count);
+            const level = Math.max(shownDb, CFG.silentDb); // 用峰值保持值，增益不追瞬时抖动
+            target = Math.min(CFG.maxBoost, Math.max(CFG.minGain, 10 ** ((tDb - level) / 20)));
+        }
+        for (const [el, rec] of attached) {
+            // volume 在接入音频图后不再起作用，自己乘回来，保持网站自己的音量条可用
+            const mirror = el.muted ? 0 : el.volume;
+            const g = target * mirror;
+            const tau = g < rec.last ? 0.08 : 0.4;
+            rec.gain.gain.setTargetAtTime(g, ctx.currentTime, tau);
+            rec.last = g;
+        }
+        lastTarget = target;
+    };
+    const resume = () => { if (ctx && ctx.state === 'suspended')
+        void ctx.resume(); };
+    document.addEventListener('pointerdown', resume, true);
+    document.addEventListener('keydown', resume, true);
+    /* ================= 3. 均衡面板 ================= */
+    const FLOOR_DB = -60; // 条形的左端
+    const rows = new Map();
+    let peerSeq = 0;
+    const dbPct = (db) => Math.max(0, Math.min(100, ((db - FLOOR_DB) / -FLOOR_DB) * 100));
+    const badge = () => {
+        if (!document.body || document.getElementById('__ws_hud'))
+            return;
+        const d = document.createElement('div');
+        d.id = '__ws_hud';
+        d.style.cssText = 'position:fixed;right:10px;bottom:10px;z-index:2147483647;display:none;width:176px;' +
+            'font:11px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;color:#ddd;background:#000c;' +
+            'padding:6px 8px;border-radius:6px;pointer-events:none;box-shadow:0 1px 6px #0006';
+        const head = document.createElement('div');
+        head.id = '__ws_head';
+        head.style.cssText = 'color:#9a9a9a;margin-bottom:4px';
+        const body = document.createElement('div');
+        body.id = '__ws_rows';
+        d.append(head, body);
+        document.body.appendChild(d);
+        // 旧版 Tampermonkey 脚本还在用 #__loud_badge 这个 id 每 100 ms 重写同一个节点，
+        // 会让 HUD 闪。把那个节点摘掉，它之后就找不到目标、停止重写。
+        document.getElementById('__loud_badge')?.remove();
+    };
+    const makeRow = (key, label) => {
+        const wrap = document.createElement('div');
+        wrap.style.cssText = 'display:flex;align-items:center;gap:6px;margin-top:2px';
+        const lbl = document.createElement('span');
+        lbl.style.cssText = 'width:26px;color:#888;flex:none;white-space:nowrap';
+        lbl.textContent = label;
+        const track = document.createElement('div');
+        track.style.cssText = 'position:relative;flex:1;height:7px;background:#ffffff1a;border-radius:2px;overflow:hidden';
+        const fill = document.createElement('div');
+        fill.style.cssText = 'position:absolute;top:0;bottom:0;left:0;width:0;background:#3f6';
+        const mark = document.createElement('div');
+        mark.style.cssText = 'position:absolute;top:0;bottom:0;width:1px;background:#fff9';
+        track.append(fill, mark);
+        const gain = document.createElement('span');
+        gain.style.cssText = 'width:40px;flex:none;text-align:right';
+        wrap.append(lbl, track, gain);
+        document.getElementById('__ws_rows')?.appendChild(wrap);
+        const rec = { wrap, lbl, fill, mark, gain };
+        rows.set(key, rec);
+        return rec;
+    };
+    // 只在“确实在均衡”时显示：本页在播 + 至少两路同时在播
+    const paint = () => {
+        const b = document.getElementById('__ws_hud');
+        if (!b)
+            return;
+        document.getElementById('__loud_badge')?.remove();
+        const now = Date.now();
+        if (now >= audioUntil || now >= countUntil) {
+            if (b.style.display !== 'none')
+                b.style.display = 'none';
+            return;
+        }
+        b.style.display = 'block';
+        const tDb = CFG.targetDb - 10 * Math.log10(Math.max(2, lastCount));
+        const markPct = `${dbPct(tDb)}%`;
+        const setRow = (key, label, db, gainDb) => {
+            const rec = rows.get(key) ?? makeRow(key, label);
+            // 条形画的是均衡之后的电平，所以正常状态下每一条都收在同一根目标线上
+            rec.fill.style.width = `${dbPct(db + gainDb)}%`;
+            rec.mark.style.left = markPct;
+            const color = gainDb > 0.3 ? '#3f6' : gainDb < -0.3 ? '#fb3' : '#888';
+            rec.fill.style.background = color;
+            rec.gain.style.color = color;
+            rec.gain.textContent = `${gainDb > 0 ? '+' : ''}${gainDb.toFixed(0)}dB`;
+        };
+        setRow('me', '本页', shownDb, 20 * Math.log10(lastTarget || 1e-4));
+        const alive = new Set(['me']);
+        for (const [id, v] of peers) {
+            // 心跳过期且可听保持也过了才收掉这一行，静音段里行不会反复消失重建
+            if (now - v.ts > CFG.expireMs && now >= (v.audibleUntil ?? 0))
+                continue;
+            alive.add(id);
+            const label = rows.get(id)?.lbl.textContent ?? `P${++peerSeq}`;
+            const db = v.lastDb ?? v.db;
+            const g = Math.min(CFG.maxBoost, Math.max(CFG.minGain, 10 ** ((tDb - db) / 20)));
+            setRow(id, label, db, 20 * Math.log10(g));
+        }
+        for (const [k, rec] of rows) {
+            if (!alive.has(k)) {
+                rec.wrap.remove();
+                rows.delete(k);
+            }
+        }
+        const head = document.getElementById('__ws_head');
+        if (head)
+            head.textContent = `均衡 · ${lastCount} 路 · 目标 ${tDb.toFixed(0)} dBFS`;
+    };
+    const start = () => {
+        badge();
+        paint();
+        setInterval(() => { tick(); paint(); }, CFG.tickMs);
+    };
+    if (document.readyState === 'complete')
+        start();
+    else
+        window.addEventListener('load', start, { once: true });
+    window.__wsLoud = () => ({
+        db: myDb,
+        shown: shownDb,
+        gain: lastTarget,
+        count: lastCount,
+        peers: peers.size,
+        media: attached.size,
+    });
+})();
