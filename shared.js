@@ -105,7 +105,7 @@ function wsMediaSweep(action, token, takeoverMs) {
                         forget(m);
                 }, takeoverMs);
             };
-            book.set(m, { token, onPlay });
+            book.set(m, { token, onPlay, connected: m.isConnected });
             m.pause();
             // pause() 同步把 paused 置真，之后的 play 事件只会来自别人的播放
             m.addEventListener('play', onPlay);
@@ -117,6 +117,9 @@ function wsMediaSweep(action, token, takeoverMs) {
     for (const [m, entry] of [...book]) {
         forget(m);
         if (entry.token !== token || !m.paused)
+            continue;
+        // 暂停时在页面上、现在已被页面移除（单页应用换了路由）：别在看不见的地方放出声音
+        if (entry.connected && !m.isConnected)
             continue;
         let p;
         try {

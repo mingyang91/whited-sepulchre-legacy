@@ -100,6 +100,8 @@ interface PauseState {
 interface WsHoldEntry {
   token: string;
   onPlay: () => void;
+  /** 记录时是否在 DOM 上；new Audio() 这类游离元素为 false */
+  connected: boolean;
 }
 
 /** 后台回给 popup 的暂停结果 */

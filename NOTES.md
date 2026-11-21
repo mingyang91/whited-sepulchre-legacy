@@ -58,7 +58,7 @@ Chrome for Testing 157（headless，临时 user-data-dir），`windows.update({s
 | Esc 按下后立即关掉这个标签 | `fffffnnnnn` 退出 |
 | Esc 按下后激活别的标签，松开不发 | `fffffnnnnn` 退出 |
 
-smoke 里用真实扩展复现：旧版 content.ts（按下即触发）三连 Esc 关闭 x.test 后，1.7 s 时窗口为 `normal`（失败）；
+smoke 里用真实扩展复现：旧版 content.ts（按下即触发）三连 Esc 关闭 x.test 后，1.65 s 时窗口为 `normal`（失败）；
 新版（松开才触发）为 `fullscreen`（通过），不依赖下面的兜底。
 
 headless 里松开事件发给新激活的标签仍能停表；macOS 真实窗口里它会被 Cocoa 视图丢掉，这一层只能手测。
@@ -68,8 +68,8 @@ headless 里松开事件发给新激活的标签仍能停表；macOS 真实窗�
 1. `content.ts`：第三下 Esc 按下时只“上膛”，等这次 Esc **松开**（keyup）时才发消息。松开事件先经过
    浏览器的管理器停表，再到页面，所以此时关标签、切标签都不会再留下计时器。按住超过 1.4 s 不触发，
    让 Chrome 自己的长按退出全屏照常工作。代价是动作在松开时发生，晚几十毫秒，感觉不到。
-2. `background.ts` 兜底：动作前记下处于 `fullscreen` 的窗口，2 秒后（越过 1.5 s 计时）如果不再全屏，
-   就 `windows.update({state:'fullscreen'})` 恢复。正常情况下用不到；旧标签里还跑着旧 content script
+2. `background.ts` 兜底：动作前记下处于 `fullscreen` 的窗口；1.3 秒时仍全屏、1.9 秒时不再全屏的（正好是
+   1.5 s 计时到点的那一段），用 `windows.update({state:'fullscreen'})` 恢复。用户在这段之外自己退出全屏不会被拉回。正常情况下用不到；旧标签里还跑着旧 content script
    （扩展重新加载后没刷新的页面）时能挡一下。
 
 ## 页面全屏不算 bug

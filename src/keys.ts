@@ -14,14 +14,34 @@
     return t instanceof HTMLElement && t.isContentEditable;
   };
 
+  // 第三下空格不交给页面：否则播放器会在暂停扫描之前自己再切一次，把正在播的视频停掉，
+  // 这个视频就不在“被本功能暂停”的记录里，恢复时也不会被放起来。
+  // 前两下照常交给页面（播放器会停一下再播），第三下连同它的 keypress / keyup 一起吞掉。
+  let swallowUp = false;
+  const swallow = (e: KeyboardEvent): void => {
+    e.preventDefault();
+    e.stopImmediatePropagation();
+  };
+  for (const type of ['keypress', 'keyup'] as const) {
+    addEventListener(type, (e: KeyboardEvent) => {
+      if (!swallowUp || e.key !== ' ') return;
+      if (type === 'keyup') swallowUp = false;
+      swallow(e);
+    }, true);
+  }
+
   addEventListener('keydown', (e: KeyboardEvent) => {
-    if (dead || e.key !== ' ' || e.repeat || e.isComposing) return;
+    if (dead) return;
+    if (e.key !== ' ') { hits = 0; return; }   // 中间夹了别的键就不算连按
+    if (e.repeat || e.isComposing) return;
     if (e.ctrlKey || e.metaKey || e.altKey || editable(e)) { hits = 0; return; }
     const now = Date.now();
-    hits = now - last < MAX_GAP ? hits + 1 : 1;
+    hits = now - last <= MAX_GAP ? hits + 1 : 1;
     last = now;
     if (hits < 3) return;
     hits = 0;
+    swallow(e);
+    swallowUp = true;
     try {
       chrome.runtime.sendMessage({ type: 'pause-toggle' }, (res: unknown) => {
         const err = chrome.runtime.lastError;

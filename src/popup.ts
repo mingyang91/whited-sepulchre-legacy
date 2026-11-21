@@ -23,8 +23,16 @@
     return parseSettings(o[SETTINGS_KEY]);
   };
 
+  // 文本框上次由程序填入的内容：用户改过没保存时，加入 / 移除按钮不覆盖它
+  let filled = '';
+  const fillHosts = (hosts: string[]): void => {
+    const box = el<HTMLTextAreaElement>('hosts');
+    if (box.value !== filled) return;
+    box.value = filled = hosts.join('\n');
+  };
+
   const fillForm = (s: Settings): void => {
-    el<HTMLTextAreaElement>('hosts').value = s.hosts.join('\n');
+    el<HTMLTextAreaElement>('hosts').value = filled = s.hosts.join('\n');
     const scope = document.querySelector<HTMLInputElement>(
       `input[name="scope"][value="${s.escScope === 'list' ? 'list' : 'current'}"]`);
     if (scope) scope.checked = true;
@@ -80,7 +88,7 @@
     if (!res || !res.ok) { show(`操作失败：${res?.error ?? 'no-response'}`, false); return; }
     show(res.listed ? `已加入 ${res.host ?? ''}` : `已移除 ${res.host ?? ''}`, true);
     const s = await readSettings();
-    fillForm(s);
+    fillHosts(s.hosts);
     paintSite(s.hosts);
   };
   el<HTMLButtonElement>('siteAdd').onclick = () => { void editList('list-add'); };
@@ -136,6 +144,7 @@
         mode: mode ? mode.value : 'close',
       }),
     });
+    filled = el<HTMLTextAreaElement>('hosts').value;
     show(`已保存 · ${hosts.length} 个域名`, true);
     paintSite(hosts);
   };

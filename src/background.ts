@@ -21,7 +21,7 @@ const seedSettings = async (): Promise<boolean> => {
 };
 
 // 站点补丁（离焦守卫 + 网页全屏）按设置里的域名动态注册，document_start 同步注入
-const syncPatchScript = async (): Promise<void> => {
+const syncPatchScriptOnce = async (): Promise<void> => {
   const { hosts } = await getSettings();
   const registered = await chrome.scripting.getRegisteredContentScripts();
   const ids = registered.map((s) => s.id).filter((id) => id === 'tc-patch');
@@ -43,6 +43,13 @@ const syncPatchScript = async (): Promise<void> => {
   }]);
 };
 
+// 安装时种子写入会触发 onChanged，与 onInstalled 自己的调用撞在一起；串起来跑，每次都重读设置
+let patchChain: Promise<void> = Promise.resolve();
+const syncPatchScript = (): Promise<void> => {
+  patchChain = patchChain.then(syncPatchScriptOnce, syncPatchScriptOnce).catch(() => undefined);
+  return patchChain;
+};
+
 // 在目标标签的所有 frame 里暂停正在播放的媒体（含 new Audio() 这种游离元素）
 const pauseTabs = async (tabIds: number[]): Promise<number> => {
   let total = 0;
@@ -52,6 +59,8 @@ const pauseTabs = async (tabIds: number[]): Promise<number> => {
         target: { tabId, allFrames: true },
         world: 'MAIN',
         func: (): number => {
+          // 收起的标签要保持安静：全局恢复不再管这些标签里记下的媒体
+          window.__wsHold?.clear();
           if (typeof window.__tcPause === 'function') return window.__tcPause();
           let n = 0;
           for (const m of document.querySelectorAll('video,audio')) {
@@ -257,18 +266,27 @@ const collectByWindow = async (host: string): Promise<Map<number, chrome.tabs.Ta
   return byWindow;
 };
 
-// 兜底：操作前处于窗口全屏的窗口，若过一会儿（越过 Chrome 长按 Esc 的 1.5 秒计时）
-// 不再全屏，就恢复回去。根因在 content.ts（三连 Esc 改为在松开时才触发）。
-const FULLSCREEN_GUARD_MS = 2000;
+// 兜底：只管 Chrome 长按 Esc 计时（1.5 秒）到点的那一小段：1.3 秒时还全屏、1.9 秒时不全屏了，
+// 才恢复。用户在这之前或之后自己退出全屏，不会被拉回去。根因在 content.ts（三连 Esc 改为松开时触发）。
+const FULLSCREEN_STILL_MS = 1300;
+const FULLSCREEN_GUARD_MS = 1900;
 const guardFullscreen = async (windowIds: number[]): Promise<void> => {
   const before: number[] = [];
   for (const id of windowIds) {
     try { if ((await chrome.windows.get(id)).state === 'fullscreen') before.push(id); } catch { /* 已关闭 */ }
   }
   if (!before.length) return;
+  const still: number[] = [];
   setTimeout(() => {
     void (async () => {
       for (const id of before) {
+        try { if ((await chrome.windows.get(id)).state === 'fullscreen') still.push(id); } catch { /* 已关闭 */ }
+      }
+    })();
+  }, FULLSCREEN_STILL_MS);
+  setTimeout(() => {
+    void (async () => {
+      for (const id of still) {
         try {
           const w = await chrome.windows.get(id);
           if (w.state !== 'fullscreen') await chrome.windows.update(id, { state: 'fullscreen' });
@@ -427,7 +445,7 @@ chrome.runtime.onInstalled.addListener((details) => {
     }
     await syncPatchScript();
     await refreshIcons();
-  })();
+  })().catch(() => undefined);
 });
 chrome.runtime.onStartup.addListener(() => { void syncPatchScript(); scheduleIcons(); });
 chrome.storage.onChanged.addListener((changes, area) => {

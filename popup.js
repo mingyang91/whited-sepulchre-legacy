@@ -24,8 +24,16 @@
         const o = await chrome.storage.sync.get({ [SETTINGS_KEY]: DEFAULTS });
         return parseSettings(o[SETTINGS_KEY]);
     };
+    // 文本框上次由程序填入的内容：用户改过没保存时，加入 / 移除按钮不覆盖它
+    let filled = '';
+    const fillHosts = (hosts) => {
+        const box = el('hosts');
+        if (box.value !== filled)
+            return;
+        box.value = filled = hosts.join('\n');
+    };
     const fillForm = (s) => {
-        el('hosts').value = s.hosts.join('\n');
+        el('hosts').value = filled = s.hosts.join('\n');
         const scope = document.querySelector(`input[name="scope"][value="${s.escScope === 'list' ? 'list' : 'current'}"]`);
         if (scope)
             scope.checked = true;
@@ -83,7 +91,7 @@
         }
         show(res.listed ? `已加入 ${res.host ?? ''}` : `已移除 ${res.host ?? ''}`, true);
         const s = await readSettings();
-        fillForm(s);
+        fillHosts(s.hosts);
         paintSite(s.hosts);
     };
     el('siteAdd').onclick = () => { void editList('list-add'); };
@@ -135,6 +143,7 @@
                 mode: mode ? mode.value : 'close',
             }),
         });
+        filled = el('hosts').value;
         show(`已保存 · ${hosts.length} 个域名`, true);
         paintSite(hosts);
     };
