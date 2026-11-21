@@ -10,7 +10,22 @@
   button{margin-top:10px;width:100%;padding:6px;background:#2b8f5e;border:0;border-radius:4px;color:#fff;font:inherit;cursor:pointer}
   #msg{margin-top:6px;height:16px;color:#7c7}
   .hint{color:#666;margin-top:4px}
+  .row{display:flex;gap:6px;align-items:center}
+  .row button{margin-top:0;width:auto;flex:none;padding:4px 8px}
+  #pauseState,#siteState{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  #pauseState.on{color:#fb3}
+  button.ghost{background:#3a3a3a}
+  section{margin-bottom:12px;padding-bottom:10px;border-bottom:1px solid #2a2a2a}
 </style>
+<section>
+  <h1>全局暂停（任意页面连按三次空格）</h1>
+  <div class="row"><span id="pauseState">…</span><button id="pauseToggle">…</button></div>
+</section>
+<section id="site" hidden>
+  <h1>当前页面</h1>
+  <div class="row"><span id="siteState"></span><button id="siteRemove" class="ghost" hidden>移除</button></div>
+  <button id="siteAdd" hidden></button>
+</section>
 <h1>站点补丁域名（离焦守卫 + 网页全屏）</h1>
 <textarea id="hosts" spellcheck="false" placeholder="每行一个域名，例如 pornhub.com"></textarea>
 <div class="hint">子域名自动包含，www. 前缀可写可不写</div>
@@ -23,4 +38,5 @@
 <button id="save">保存</button>
 <button id="restore" style="background:#2b5f8f;margin-top:6px">恢复上次收起</button>
 <div id="msg"></div>
+<script src="shared.js"></script>
 <script src="popup.js"></script>
