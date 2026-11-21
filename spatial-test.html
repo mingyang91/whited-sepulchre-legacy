@@ -32,6 +32,8 @@ button{font:inherit;color:var(--fg);background:var(--chip);border:1px solid var(
 button:hover{border-color:var(--accent)}
 button.on{background:var(--accent);color:#fff;border-color:var(--accent)}
 button.primary{background:var(--accent);color:#fff;border-color:var(--accent);font-weight:600}
+input:not([type]){font:inherit;color:var(--fg);background:var(--chip);border:1px solid var(--line);
+  border-radius:8px;padding:6px 9px}
 .grid{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0 4px}
 .row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}
 .meter{display:inline-block;width:120px;height:10px;background:var(--chip);border:1px solid var(--line);border-radius:5px;overflow:hidden;vertical-align:middle}
@@ -58,6 +60,7 @@ ol#blindHistory{margin:8px 0 0 20px;padding:0;font-size:14px}
     <li><b>必须戴耳机。</b>用音箱时两只耳朵互相串音，左右和前后都听不出来；HRTF 的前提就是不串音。</li>
     <li><b>macOS 上先关掉系统的「空间化立体声 / 空间音频」。</b>打开控制中心，点 AirPods 右边的箭头，把「空间音频」设为「关闭」；再到系统设置 → 声音 → 输出设备里确认没开着空间化。否则系统会在这一页之上再叠一层空间化，方位会被改掉。</li>
     <li><b>声音由你的点击启动</b>（浏览器自动播放策略）。右上角的「全部停止」随时能停。</li>
+    <li><b>想试头部追踪：</b>看下面「头部追踪」一节。默认关闭，不连接时这一页和现在完全一样；<b>头部追踪只改听者朝向，不改声源位置</b>。</li>
   </ol>
 </div>
 
@@ -67,6 +70,33 @@ ol#blindHistory{margin:8px 0 0 20px;padding:0;font-size:14px}
   <span class="meter"><span id="meterbar"></span></span>
   <span id="status" class="muted">未开始 · AudioContext 尚未创建</span>
 </div>
+
+<section>
+  <h2>头部追踪（可选，默认关闭）</h2>
+  <p><b>头部追踪只改听者的朝向，不改声源位置。</b>声源待在房间里原来的位置，你戴耳机转头时声音留在原处，这一节就是让你亲耳验证这一点。默认关闭：不连接、不模拟时，这一节不建连接、不起循环，页面行为与没有它时完全一样。</p>
+  <p class="muted">用法：先跑本机姿态程序（读 AirPods 的姿态，按下面的格式往 <code>ws://127.0.0.1:8765</code> 发 NDJSON），再点「连接本机姿态源」；没有 AirPods 时用「本地模拟转头」看效果。姿态帧格式（一行一条 JSON）：<code>{"seq":37,"t":0.481,"q":[w,x,y,z],"yaw":3.21,"pitch":-1.04,"roll":0.42}</code>。<code>q</code> 是单位四元数，设备系 −Z 朝前、+Y 朝上；<code>yaw/pitch/roll</code> 只用于显示。端口在左边输入框里改。</p>
+  <div class="row">
+    <span class="muted">姿态源：</span>
+    <input id="htUrl" value="ws://127.0.0.1:8765" size="26" spellcheck="false">
+    <button id="htConnect" class="primary">连接本机姿态源</button>
+    <button id="htDisconnect">断开</button>
+    <button id="htRecenter">归零（recenter）</button>
+    <button id="htSim">本地模拟转头</button>
+  </div>
+  <p id="htStatus" class="muted">未连接 · 页面行为与没有头部追踪时一样</p>
+  <p id="htNote" class="muted"></p>
+  <div class="row">
+    <span class="muted">最近一帧：</span>
+    <span>yaw <b id="htYaw">—</b>&#176;</span>
+    <span>pitch <b id="htPitch">—</b>&#176;</span>
+    <span>roll <b id="htRoll">—</b>&#176;</span>
+    <span class="muted">·</span>
+    <span>帧率 <b id="htFps">—</b> 帧/秒</span>
+    <span>抖动 <b id="htJitter">—</b> ms</span>
+    <span>延迟估计 <b id="htLatency">—</b> ms</span>
+  </div>
+  <p class="muted"><b>归零</b>把点它的那一刻的朝向记为正前方，之后应用的是相对这个零点的朝向（<code>q0⁻¹ · q</code>），不用重启本机姿态程序就能重新对准。<b>延迟估计</b>取帧里的 <code>t</code> 与页面收到时刻之差，把最近约 20 秒里最小的那个差当作时钟差，再取当前差与它的差；它只反映单程传输，不是端到端音频延迟，而且要求两侧时钟走得一样快，所以标明是估计值。</p>
+</section>
 
 <section>
   <h2>1. 声源</h2>
@@ -168,9 +198,10 @@ ol#blindHistory{margin:8px 0 0 20px;padding:0;font-size:14px}
       <tr><td>纯低频噪声</td><td>上下定位是否依赖高频</td><td>依赖。纯低频的声音听不出上下差别</td></tr>
       <tr><td>三声源同时</td><td>多标签页同时出声时靠方位分开是否够用</td><td>分得开，但要听一会儿</td></tr>
       <tr><td>盲测</td><td>排除「知道答案后的脑补」</td><td>—</td></tr>
+      <tr><td>头部追踪（见上面「头部追踪」一节）</td><td>转头时声音是否留在原处</td><td>前后线索变强，这是它唯一明确的好处；上下方向不会因此变好</td></tr>
     </tbody>
   </table>
-  <p class="muted">头部追踪不在这一页的范围内：它需要原生程序读 AirPods 的姿态，另算一条线。加上它以后，转头时左右和前后都能跟着更新，前后不再容易被听反。</p>
+  <p class="muted">头部追踪只影响听者朝向，不改变声源位置：声源待在房间里原来的位置，你转头时声音留在原处。没有头部追踪时前后不可靠，后面的声音常被听成前面；有头部追踪时前后线索会变强，这是它唯一明确的好处，上下方向不会因此变好。</p>
 </section>
 
 <section>
@@ -263,8 +294,9 @@ function setPos(c, p, az, el, r, ramp) {
   }
 }
 
-/* 监听者固定在原点、面向正前、头顶朝上 */
+/* 监听者固定在原点、面向正前、头顶朝上。头部追踪开着时它会被下一帧的姿态覆盖 */
 function setListener(c) {
+  HT.scheduled = null;   /* 这里把朝向写回正前，头部追踪的「目标值」缓存作废，下一帧会重新写 */
   const l = c.listener, t = c.currentTime;
   if (l.forwardX) {
     rampParam(l.forwardX, 0, t, 0); rampParam(l.forwardY, 0, t, 0); rampParam(l.forwardZ, -1, t, 0);
@@ -471,6 +503,255 @@ async function selfCheck() {
   $('selfStatus').textContent = '完成（离线渲染 ' + c.sampleRate + ' Hz，1 秒，脉冲宽带噪声；只覆盖第 2 节那种单声源）';
 }
 
+/* ---------------------------- 头部追踪 ---------------------------- *
+ * 只改听者朝向（AudioListener 的 forward / up），不动声源方位：
+ * 方位是声源在房间里的位置，姿态只动听者。
+ * 默认关闭：不连接、不模拟时，这段代码不建连接、不起循环、不写日志。
+ * 姿态帧是一行一条 JSON（NDJSON）：
+ *   {"seq":37,"t":0.481,"q":[w,x,y,z],"yaw":3.21,"pitch":-1.04,"roll":0.42}
+ * q 是单位四元数，设备系 −Z 朝前、+Y 朝上；yaw/pitch/roll 只用于显示。
+ * ------------------------------------------------------------------ */
+const HT = {
+  ws: null, url: 'ws://127.0.0.1:8765', connected: false, buf: '',
+  latestQ: null, latestEuler: null, lastSource: null, bad: 0,
+  q0: null, applied: [1, 0, 0, 0], forward: [0, 0, -1], up: [0, 1, 0], scheduled: null,
+  sim: false, simT0: 0, simSeq: 0, raf: null,
+  stat: { times: [], arrivals: [], offsets: [], lastArrival: 0, frames: 0 }
+};
+
+function qNorm(q) {
+  const n = Math.hypot(q[0], q[1], q[2], q[3]) || 1;
+  return [q[0] / n, q[1] / n, q[2] / n, q[3] / n];
+}
+function qConj(q) { return [q[0], -q[1], -q[2], -q[3]]; }
+function qMul(a, b) {
+  return [
+    a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3],
+    a[0] * b[1] + a[1] * b[0] + a[2] * b[3] - a[3] * b[2],
+    a[0] * b[2] - a[1] * b[3] + a[2] * b[0] + a[3] * b[1],
+    a[0] * b[3] + a[1] * b[2] - a[2] * b[1] + a[3] * b[0]
+  ];
+}
+/* 用四元数旋转一个向量：v + 2w(qv×v) + 2 qv×(qv×v) */
+function qRotate(q, v) {
+  const w = q[0], x = q[1], y = q[2], z = q[3], vx = v[0], vy = v[1], vz = v[2];
+  const tx = 2 * (y * vz - z * vy), ty = 2 * (z * vx - x * vz), tz = 2 * (x * vy - y * vx);
+  return [
+    vx + w * tx + (y * tz - z * ty),
+    vy + w * ty + (z * tx - x * tz),
+    vz + w * tz + (x * ty - y * tx)
+  ];
+}
+/* 本地模拟用：先绕 +Y 转 yaw，再绕 +X 转 pitch */
+function qFromYawPitch(yawDeg, pitchDeg) {
+  const y = yawDeg * Math.PI / 360, p = pitchDeg * Math.PI / 360;
+  return qNorm(qMul([Math.cos(y), 0, Math.sin(y), 0], [Math.cos(p), Math.sin(p), 0, 0]));
+}
+
+function htSet(text) { $('htStatus').textContent = text; }
+function htNote(text) { $('htNote').textContent = text; }
+function htActive() { return HT.connected || HT.sim; }
+
+/* 归零后应用 q0⁻¹ · q；没有零点就直接用 q */
+function htRecompute() {
+  if (!HT.latestQ) return;
+  HT.applied = HT.q0 ? qNorm(qMul(qConj(HT.q0), HT.latestQ)) : qNorm(HT.latestQ);
+}
+
+/* 把朝向写进当前 AudioContext 的 AudioListener，用 setTargetAtTime 平滑（时间常数 0.02 秒） */
+function htApply() {
+  HT.forward = qRotate(HT.applied, [0, 0, -1]);
+  HT.up = qRotate(HT.applied, [0, 1, 0]);
+  if (!ctx || !ctx.listener) return;
+  const l = ctx.listener, f = HT.forward, u = HT.up;
+  if (!l.forwardX) { l.setOrientation(f[0], f[1], f[2], u[0], u[1], u[2]); return; }
+  const s = HT.scheduled;
+  if (s && Math.abs(s[0] - f[0]) < 2e-4 && Math.abs(s[1] - f[1]) < 2e-4 && Math.abs(s[2] - f[2]) < 2e-4 &&
+      Math.abs(s[3] - u[0]) < 2e-4 && Math.abs(s[4] - u[1]) < 2e-4 && Math.abs(s[5] - u[2]) < 2e-4) return;
+  const t = ctx.currentTime;
+  l.forwardX.setTargetAtTime(f[0], t, 0.02);
+  l.forwardY.setTargetAtTime(f[1], t, 0.02);
+  l.forwardZ.setTargetAtTime(f[2], t, 0.02);
+  l.upX.setTargetAtTime(u[0], t, 0.02);
+  l.upY.setTargetAtTime(u[1], t, 0.02);
+  l.upZ.setTargetAtTime(u[2], t, 0.02);
+  HT.scheduled = [f[0], f[1], f[2], u[0], u[1], u[2]];
+}
+
+/* 回到正前：既改听者参数，也把内部记的朝向清干净，免得调试接口读到过期的值 */
+function htResetListener() {
+  HT.applied = [1, 0, 0, 0];
+  HT.forward = [0, 0, -1];
+  HT.up = [0, 1, 0];
+  if (ctx) setListener(ctx);
+}
+function htResetStats() { HT.stat = { times: [], arrivals: [], offsets: [], lastArrival: 0, frames: 0 }; }
+
+/* 收一帧姿态；source: 'ws' 或 'sim' */
+function htFrame(f, source) {
+  if (!f || !Array.isArray(f.q) || f.q.length !== 4) return;
+  for (let i = 0; i < 4; i++) if (!Number.isFinite(f.q[i])) return;
+  HT.latestQ = qNorm(f.q);
+  HT.latestEuler = {
+    yaw: Number.isFinite(f.yaw) ? f.yaw : null,
+    pitch: Number.isFinite(f.pitch) ? f.pitch : null,
+    roll: Number.isFinite(f.roll) ? f.roll : null
+  };
+  HT.lastSource = source;
+  htRecompute();
+  const st = HT.stat, now = performance.now();
+  if (st.lastArrival) { st.arrivals.push(now - st.lastArrival); if (st.arrivals.length > 240) st.arrivals.shift(); }
+  st.lastArrival = now;
+  st.times.push(now); if (st.times.length > 240) st.times.shift();
+  st.frames++;
+  /* 只有真的从网络来的帧才算时钟差；模拟帧的 t 就是页面自己的时钟 */
+  if (source === 'ws' && Number.isFinite(f.t)) {
+    st.offsets.push(now / 1000 - f.t);
+    if (st.offsets.length > 600) st.offsets.shift();
+  }
+}
+
+/* 状态显示：帧率、到达间隔抖动、延迟估计（估计值，见页面说明） */
+function htReadout() {
+  const st = HT.stat, now = performance.now();
+  /* 没在连接也没在模拟时，帧率/抖动/延迟留着上一次的数字只会误导，一律回到空 */
+  if (!htActive()) {
+    ['htFps', 'htJitter', 'htLatency', 'htYaw', 'htPitch', 'htRoll'].forEach(function (id) {
+      $(id).textContent = '\u2014';
+    });
+    return;
+  }
+  let fps = 0;
+  for (let i = st.times.length - 1; i >= 0; i--) { if (now - st.times[i] <= 1000) fps++; else break; }
+  let jit = null;
+  if (st.arrivals.length >= 4) {
+    const m = st.arrivals.reduce(function (s, v) { return s + v; }, 0) / st.arrivals.length;
+    jit = Math.sqrt(st.arrivals.reduce(function (s, v) { return s + (v - m) * (v - m); }, 0) / st.arrivals.length);
+  }
+  let lat = null;
+  if (HT.lastSource === 'ws' && st.offsets.length >= 4) {
+    let mn = Infinity;
+    for (let i = 0; i < st.offsets.length; i++) if (st.offsets[i] < mn) mn = st.offsets[i];
+    lat = (st.offsets[st.offsets.length - 1] - mn) * 1000;
+  }
+  $('htFps').textContent = fps ? String(fps) : '\u2014';
+  $('htJitter').textContent = jit === null ? '\u2014' : jit.toFixed(1);
+  $('htLatency').textContent = lat === null ? '\u2014' : lat.toFixed(1);
+  const e = HT.latestEuler;
+  $('htYaw').textContent = e && e.yaw !== null ? e.yaw.toFixed(1) : '\u2014';
+  $('htPitch').textContent = e && e.pitch !== null ? e.pitch.toFixed(1) : '\u2014';
+  $('htRoll').textContent = e && e.roll !== null ? e.roll.toFixed(1) : '\u2014';
+}
+
+function htSimTick() {
+  const t = (performance.now() - HT.simT0) / 1000;
+  const yaw = 45 * Math.sin(2 * Math.PI * 0.15 * t);
+  const pitch = 8 * Math.sin(2 * Math.PI * 0.09 * t + 1);
+  HT.simSeq++;
+  htFrame({ seq: HT.simSeq, t: t, q: qFromYawPitch(yaw, pitch), yaw: yaw, pitch: pitch, roll: 0 }, 'sim');
+}
+
+/* 应用与显示的循环：只在连接中或模拟中跑 */
+function htLoop() {
+  HT.raf = null;
+  if (!htActive()) return;
+  if (HT.sim) htSimTick();
+  htApply();
+  htReadout();
+  HT.raf = requestAnimationFrame(htLoop);
+}
+function htStartLoop() { if (!HT.raf) HT.raf = requestAnimationFrame(htLoop); }
+function htStopLoopIfIdle() { if (!htActive() && HT.raf) { cancelAnimationFrame(HT.raf); HT.raf = null; } }
+
+function htCloseSocket() {
+  const ws = HT.ws;
+  HT.ws = null; HT.connected = false;
+  if (ws) { try { ws.close(); } catch (e) { } }
+}
+
+function htConnect() {
+  htStopSim(true);
+  htCloseSocket();
+  const url = (($('htUrl') && $('htUrl').value) || '').trim() || 'ws://127.0.0.1:8765';
+  HT.url = url;
+  let ws;
+  try { ws = new WebSocket(url); }
+  catch (e) { htSet('无法创建连接 · ' + (e && e.message ? e.message : e)); return; }
+  HT.ws = ws; HT.buf = ''; HT.bad = 0;
+  htResetStats();
+  htSet('连接中… ' + url);
+  ws.onopen = function () {
+    if (HT.ws !== ws) return;
+    HT.connected = true; HT.buf = '';
+    htSet('已连接 · ' + url);
+    htStartLoop();
+  };
+  ws.onmessage = function (ev) {
+    if (HT.ws !== ws) return;
+    HT.buf += typeof ev.data === 'string' ? ev.data : '';
+    let i;
+    while ((i = HT.buf.indexOf('\n')) >= 0) {
+      const line = HT.buf.slice(0, i).trim();
+      HT.buf = HT.buf.slice(i + 1);
+      if (!line) continue;
+      let f = null;
+      try { f = JSON.parse(line); } catch (e) { HT.bad++; continue; }
+      htFrame(f, 'ws');
+    }
+    /* 对方一直不发换行时，别让缓冲无限涨 */
+    if (HT.buf.length > 65536) HT.buf = HT.buf.slice(-4096);
+  };
+  ws.onerror = function () { if (HT.ws === ws) htSet('连接出错 · ' + url + '（本机姿态程序没在跑，或端口不对）'); };
+  ws.onclose = function () {
+    if (HT.ws !== ws) return;
+    HT.ws = null; HT.connected = false;
+    HT.latestQ = null; HT.latestEuler = null; HT.lastSource = null;
+    htResetListener();
+    htStopLoopIfIdle();
+    htReadout();
+    htSet('已断开 · ' + url + ' · 听者朝向回到正前');
+  };
+}
+
+function htDisconnect() {
+  htCloseSocket();
+  HT.latestQ = null; HT.latestEuler = null; HT.lastSource = null;
+  htResetListener();
+  htStopLoopIfIdle();
+  htReadout();
+  htSet('未连接 · 页面行为与没有头部追踪时一样');
+  htNote('');
+}
+
+function htRecenter() {
+  if (!HT.latestQ) { htNote('归零失败：还没有收到姿态帧'); return; }
+  HT.q0 = HT.latestQ.slice();
+  htRecompute();
+  htApply();
+  htNote('已归零 · 把点「归零」那一刻的朝向记为正前方' + (HT.sim ? '（本地模拟）' : ''));
+}
+
+function htStopSim(silent) {
+  if (!HT.sim) return;
+  HT.sim = false;
+  $('htSim').classList.remove('on');
+  HT.latestQ = null; HT.latestEuler = null; HT.lastSource = null;
+  htResetListener();
+  htStopLoopIfIdle();
+  if (!silent) { htReadout(); htSet('未连接 · 页面行为与没有头部追踪时一样'); htNote('本地模拟已关'); }
+}
+
+function htToggleSim() {
+  if (HT.sim) { htStopSim(false); return; }
+  htCloseSocket();
+  HT.sim = true; HT.simT0 = performance.now(); HT.simSeq = 0;
+  htResetStats();
+  $('htSim').classList.add('on');
+  htSet('本地模拟中 · 不连任何外部程序');
+  htNote('本地模拟已开：页面自己生成慢速正弦 yaw（±45°，周期约 6.7 秒），用来看朝向确实作用到听者');
+  htStartLoop();
+}
+
 /* ---------------------------- 界面接线 ---------------------------- */
 function setStatus(t) { $('status').textContent = t; }
 
@@ -491,6 +772,10 @@ function startMeter() {
 
 $('start').addEventListener('click', function () { startAudio(); });
 $('stop').addEventListener('click', function () { stopAll(); });
+$('htConnect').addEventListener('click', htConnect);
+$('htDisconnect').addEventListener('click', htDisconnect);
+$('htRecenter').addEventListener('click', htRecenter);
+$('htSim').addEventListener('click', htToggleSim);
 
 document.querySelectorAll('button.pos').forEach(function (b) {
   b.addEventListener('click', function () {
@@ -576,6 +861,57 @@ window.__sa = {
       voices: (slots.single ? 1 : 0) + slots.scene.length + (slots.blind ? 1 : 0),
       model: model, kind: kind
     };
+  },
+  /* 头部追踪：自动化验证用 */
+  headTracking: {
+    connect: function (url) { if (url) $('htUrl').value = url; htConnect(); },
+    disconnect: function () { htDisconnect(); },
+    recenter: function () { htRecenter(); },
+    simulate: function (on) {
+      const want = on === undefined ? !HT.sim : !!on;
+      if (want !== HT.sim) htToggleSim();
+      return HT.sim;
+    },
+    /* 姿态与最终写进听者的朝向（我们自己算的那一份） */
+    pose: function () {
+      return {
+        source: HT.lastSource, connected: HT.connected, sim: HT.sim, url: HT.url,
+        frames: HT.stat.frames, bad: HT.bad,
+        latestQ: HT.latestQ, q0: HT.q0, applied: HT.applied,
+        forward: HT.forward, up: HT.up, euler: HT.latestEuler,
+        scheduled: HT.scheduled, hasCtx: !!ctx, raf: !!HT.raf
+      };
+    },
+    /* AudioListener 参数对象里的实际值 */
+    listener: function () {
+      if (!ctx || !ctx.listener) return null;
+      const l = ctx.listener;
+      if (!l.forwardX) return { legacy: true };
+      return {
+        fx: l.forwardX.value, fy: l.forwardY.value, fz: l.forwardZ.value,
+        ux: l.upX.value, uy: l.upY.value, uz: l.upZ.value
+      };
+    },
+    stats: function () {
+      const st = HT.stat, now = performance.now();
+      let fps = 0;
+      for (let i = st.times.length - 1; i >= 0; i--) { if (now - st.times[i] <= 1000) fps++; else break; }
+      let jit = null;
+      if (st.arrivals.length >= 4) {
+        const m = st.arrivals.reduce(function (s, v) { return s + v; }, 0) / st.arrivals.length;
+        jit = Math.sqrt(st.arrivals.reduce(function (s, v) { return s + (v - m) * (v - m); }, 0) / st.arrivals.length);
+      }
+      let lat = null;
+      if (HT.lastSource === 'ws' && st.offsets.length >= 4) {
+        let mn = Infinity;
+        for (let i = 0; i < st.offsets.length; i++) if (st.offsets[i] < mn) mn = st.offsets[i];
+        lat = (st.offsets[st.offsets.length - 1] - mn) * 1000;
+      }
+      return {
+        frames: st.frames, fps: fps, jitterMs: jit, latencyEstimateMs: lat,
+        arrivalSamples: st.arrivals.length, offsetSamples: st.offsets.length, source: HT.lastSource
+      };
+    }
   }
 };
 </script>
