@@ -6,6 +6,9 @@ Chrome MV3 扩展：三连 Esc 收起当前域名的标签组，三连空格全�
 源码在 `src/*.ts`。`npm run build` 用 tsc 编译并把 JS 复制到根目录，`npm run check` 做类型检查并禁止 any，
 `npm run smoke` 启动一个独立的 Chrome for Testing（临时 user-data-dir，跑完删除）做单测与端到端测试。
 
+空间音频与头部追踪的构建、安装、试听和撤销见下文「空间音频与头部追踪」。原生姿态探针的源码在 `native/`，
+单文件试听页在 `tools/spatial-test.html`，模拟姿态源在 `tools/sim-pose.mjs`。
+
 ## 2.7 更新说明：从新路径加载
 
 ### 怎么从新路径加载
@@ -70,7 +73,7 @@ SHA-256 的前 32 个十六进制字符，再把 0–f 映射成 a–p。之后�
 3. 工具栏图标在浅色和深色工具栏上的观感，以及 16px 下是否容易辨认。
 4. 旧扩展移除、新路径加载后，弹窗里的 9 个域名、折叠范围和动作是否与原来一致。
 
-## 按标签页定位的空间音频
+## 空间音频与头部追踪
 
 戴上耳机，同时放声音的标签页会分居左右，你能听出哪一路来自哪个方向。后台只盯当前正在发声（audible）的标签页：
 把可听的标签按 index 排好（和标签栏从左到右一致），两路分到左右各三十度，三路是左中右，四路和五路用固定的位置
@@ -82,72 +85,75 @@ SHA-256 的前 32 个十六进制字符，再把 0–f 映射成 a–p。之后�
 本版只做左右和前方这条水平弧线，没有高度，也没有前后纵深。
 
 开关在弹窗里，默认打开，改动立刻生效：关掉后所有标签页马上回到不做定位的普通立体声，不用刷新页面。
-这一版不需要任何新权限，每个标签页在自己的音频上下文里定位，几路声音由系统在输出端相加，所以延迟几乎没有。
+定位本身不需要额外权限：每个标签页在自己的音频上下文里合成，几路声音由系统在输出端相加。头部追踪另算，
+它用 `nativeMessaging` 权限连本机 host，清单、授权和撤销见下面几节。
 
 听感上的代价和边界写在 [NOTES.md](NOTES.md) 的「已知问题」一节，动手听之前建议先看那里的 HRTF 音色与宽度说明，
 以及「macOS 与 AirPods 的前置条件」。
 
-### 自己听一遍
+### 一次性准备：构建原生程序、装 host、开开关
 
-自动测试跑在 headless 的 Chrome for Testing 里，听感只能由你在自己的耳机上判断，下面几项请手动确认：
+**1. 构建原生程序。** 只在第一次或改了 `native/` 的源码后需要。需要 macOS 14 以上和命令行工具（缺了就 `xcode-select --install`）。
 
-1. **左右分开。** 开两个标签页各放一段音乐，让两路同时响，应能听到一左一右，而不是叠在脑袋中间；
-   两路放同一首曲子时最容易分辨。把弹窗里的开关关掉，两路应立刻回到正常立体声、方位消失；再打开方位回来。
-2. **左中右。** 三个标签页同时响，按 index 排序的中间那一路应来自正前方正中，左右两路分居两侧。
-3. **macOS 系统空间音频先关掉。** 系统里若开着「空间化立体声」（菜单栏或控制中心的音频输出设置，
-   Apple 支持文档 102469），会在扩展的 HRTF 之上再叠一层空间化，方位会糊掉。试听前先把它关掉。
-4. **AirPods 通话模式。** 只要有任何标签页在用麦克风，AirPods 会切到通话模式，输出变成单声道，这时听不到定位，
-   通话结束后恢复。
-5. **响度均衡照旧。** 空间节点插在增益和限幅器之间，均衡那条链路没有动。页面右下角的均衡面板（HUD）
-   读数与各标签页的增益调整应与以前一样工作。
+```sh
+cd native && ./build.sh        # 产出 native/build/probe，Info.plist 已嵌入
+```
 
-## 头部追踪（实验，默认关）
+`./build.sh selftest` 另外编出 `build/ws-selftest` 并跑 50 项 WebSocket 自检。
 
-打开弹窗里的「头部追踪（需要本机程序）」后，扩展用 Chrome Native Messaging 连本机的
-`com.whitedsepulchre.spatial_probe` host，把每一帧 AirPods 姿态（四元数）送到每个标签页，更新该页
-`AudioContext.listener` 的 forward / up。声音仍由页面里的 `PannerNode(HRTF)` 合成，不接管音频输出；
-转头时声源留在房间原位，听到的方向跟着头变。姿态不会改变声像节点的坐标，只改变听者的朝向。
+**2. 装 host 清单。** 扩展不会替你写这份文件，也不会替你启动程序。
 
-开关默认关。关着时扩展不连 host；打开后连不上就按 1 秒、5 秒、30 秒、5 分钟的间隔静默重试，
-不往控制台刷错误。host 不在是默认状态，扩展的其它功能不受影响。
+```sh
+cp native/com.whitedsepulchre.spatial_probe.json.example \
+   "$HOME/Library/Application Support/Google/Chrome/NativeMessagingHosts/com.whitedsepulchre.spatial_probe.json"
+```
 
-### 装 host（这几步留给你做，扩展不会替你写清单或装程序）
+然后把清单里的 `path` 改成 `<仓库的绝对路径>/native/whited-sepulchre-probe-host`。它必须指向包装脚本，不能直接指向 `probe`：Chrome 拉起 host 时不传自定义参数，包装脚本才带上 `--no-audio --head-tracking motion --pose native` 这些开关。`allowed_origins` 已经写死为扩展 ID `lpchajlokhmnppgnancdkbfehhkfmkeh`，不要改。Chrome for Testing 用 `Google/ChromeForTesting/NativeMessagingHosts/`；文件名必须与 `name` 一致。
 
-1. 选一个 host 可执行文件：
-   - 没有 AirPods：用仓库里的 `tools/sim-pose.mjs`，它按 40 Hz 输出慢速正弦 yaw，已经可执行；
-   - 有 AirPods：用 `~/repository/whited-sepulchre-native-probe/probe`，但它需要
-     `--no-audio --head-tracking motion --pose native --pose-rate 30` 这些参数，而 Chrome 拉起 host 时
-     不会传自定义参数。写一个可执行包装脚本，例如 `~/bin/whited-sepulchre-probe-host`：
+没有 AirPods 也可以先把链路走通：把 `path` 指向 `tools/sim-pose.mjs`（已可执行，40 Hz 正弦 yaw）。它不碰 CoreMotion、不触发授权，只适合核对数值，不能代替真实听感。
 
-     ```sh
-     #!/bin/sh
-     exec /Users/mingyang/repository/whited-sepulchre-native-probe/probe \
-       --no-audio --head-tracking motion --pose native --pose-rate 30
-     ```
+**3. 重载扩展。** 打开 `chrome://extensions`，对本仓库那一条点重载。`native/`、`tools/` 这些目录不影响扩展加载，`manifest.json` 不用改。
 
-     再 `chmod +x`，把清单的 `path` 指向这个包装脚本。
-2. 把清单复制到 Chrome 的用户级目录，再把 `path` 改成第 1 步的绝对路径：
+**4. 勾开关。** 弹窗里的空间音频开关默认打开；下面一行「头部追踪（需要本机程序）」默认关，勾上后后台才会去连 host。第一次真正读取 AirPods 姿态时，系统会弹「运动与健身」授权。
 
-   ```sh
-   mkdir -p "$HOME/Library/Application Support/Google/Chrome/NativeMessagingHosts"
-   cp tools/com.whitedsepulchre.spatial_probe.json.example \
-      "$HOME/Library/Application Support/Google/Chrome/NativeMessagingHosts/com.whitedsepulchre.spatial_probe.json"
-   ```
+### 戴耳机听
 
-   Chrome for Testing 用 `Google/ChromeForTesting/NativeMessagingHosts/`。文件名必须与 `name` 一致。
-3. 在 `chrome://extensions` 重新加载扩展，打开弹窗勾上「头部追踪」。弹窗会显示已开启；
-   页面里连上 host 后，转头应能听到声源留在原位。
+**扩展本体。** 让两个标签页同时放声音，两路应分居左右；关掉弹窗里的开关，两路立刻叠回中间，再开又分开。三路同时响时，按标签栏顺序中间的那一路应在正前方。
+
+**试听页。** `tools/spatial-test.html` 是单文件、自包含的页面，双击用 Chrome 打开即可，不依赖扩展，也不需要网络。第 7 节是离线渲染的自检数据。
+
+试听页的头部追踪一节需要另起一个本机姿态源，再在页面里点「连接本机姿态源」（默认 `ws://127.0.0.1:8765`）：
+
+```sh
+native/build/probe --no-audio --head-tracking motion --pose ws     # 真实 AirPods
+native/build/probe --no-audio --pose ws --sim-motion               # 合成轨迹，无授权
+```
+
+**A/B 三组，一次听一组：**
+
+1. 扩展的方位开关开 / 关：同一段音乐放在两个标签页，开是左右分开，关是普通立体声。
+2. 试听页的「响应」选「平滑（旧）」/「跟手（新）」：同一次转头，跟手应该更快接上。这一版把扩展与页面的平滑常数都降到 4 ms，25 Hz 姿态帧下 yaw 60° 的 95% 响应从约 61 ms 降到约 18 ms。
+3. 试听页的 HRTF / equalpower：HRTF 有前后与上下（上下本来就弱），equalpower 只分左右。
+
+盲测模式随机放一个位置，猜完再揭晓，用来排除「知道答案就脑补方位」。
+
+**前置条件：** macOS 的「空间化立体声」关掉，否则会在扩展的 HRTF 之上再叠一层；AirPods 一旦被任何标签页占用麦克风就切通话模式，输出变单声道，定位消失，通话结束后恢复。
 
 ### 撤掉
 
-1. 弹窗里取消「头部追踪」：后台立刻断开 host，并让所有页面把 listener 复位到正前方。
-2. 删除上面那份清单文件。
-3. 若 host 还在跑，结束它（模拟源可用 `pkill -f sim-pose.mjs`；probe 按它的退出键或 `kill`）。
+1. 弹窗里取消「头部追踪」：后台立刻断开 host，页面把 listener 复位到正前方。关掉空间音频开关则所有标签页回到普通立体声。
+2. 删清单：
 
-### 实测数字（headless Chrome for Testing + 模拟 host）
+   ```sh
+   rm "$HOME/Library/Application Support/Google/Chrome/NativeMessagingHosts/com.whitedsepulchre.spatial_probe.json"
+   ```
 
-`npm run smoke` 把清单写进临时 profile 的 `NativeMessagingHosts/`，用 `tools/sim-pose.mjs` 走完整条链路，
-不改真实 Chrome 配置。40 Hz 的模拟源在页面里测到约 38.7 帧/秒；相邻帧到达间隔的中位数约 26.0 ms。
-端到端额外延迟（每一帧减去观测到的最快一帧，跨进程时钟偏移按最小观测值估计）中位数约 0.19 ms、
-p95 约 0.33 ms。这个办法只能分辨延迟的相对抖动，最快的那个样本把时钟偏移和最小传输延迟一起吸收进去了，
-所以不要把 0.19 ms 当成绝对单向延迟。真实 AirPods 的姿态、授权弹窗和听感没有在这一轮验证。
+3. 若 host 还在跑：`pkill -f sim-pose.mjs`，或 `pkill -f native/build/probe`。
+4. 授权：系统设置 → 隐私与安全性 → 运动与健身，关掉 probe（或弹窗里显示的那个名字）。`tccutil reset Motion` 会重置所有程序在这项权限上的记录，这一步没有实测过。
+
+### 边界与细节
+
+HRTF 把每一路混成单声道，原来铺开的立体声会变窄，音色也略有变化；方位按当前可听集合重算，某一路停下后其它路可能重排；只有顶层 frame 的媒体会被接管。分配规则、数据通路、自动化测试方法和这些取舍写在 [NOTES.md](NOTES.md) 的对应几节。
+
+原生程序的全部参数、三种姿态出口、帧格式、授权与排错写在 [native/README.md](native/README.md)。真实 AirPods 的姿态频率、样本年龄、轴向符号和授权归属都没有实测，第一次戴耳机用时按未知对待。
+

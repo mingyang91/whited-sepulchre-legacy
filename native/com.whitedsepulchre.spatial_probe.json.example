@@ -1,0 +1,7 @@
+{
+  "name": "com.whitedsepulchre.spatial_probe",
+  "description": "AirPods 头部姿态 host（whited sepulchre 空间音频探针）",
+  "path": "/absolute/path/to/whited-sepulchre/native/whited-sepulchre-probe-host",
+  "type": "stdio",
+  "allowed_origins": ["chrome-extension://lpchajlokhmnppgnancdkbfehhkfmkeh/"]
+}

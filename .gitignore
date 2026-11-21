@@ -1,5 +1,6 @@
 node_modules/
 build/
+native/build/
 .DS_Store
 seed-settings.json
 seed.js

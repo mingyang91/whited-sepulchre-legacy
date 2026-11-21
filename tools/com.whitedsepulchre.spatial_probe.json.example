@@ -1,7 +1,0 @@
-{
-  "name": "com.whitedsepulchre.spatial_probe",
-  "description": "模拟头部姿态源（Native Messaging stdio host）：没有 AirPods 时测试头部追踪链路",
-  "path": "/Users/mingyang/repository/whited-sepulchre/tools/sim-pose.mjs",
-  "type": "stdio",
-  "allowed_origins": ["chrome-extension://lpchajlokhmnppgnancdkbfehhkfmkeh/"]
-}

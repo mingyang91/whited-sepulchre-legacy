@@ -1,0 +1,10 @@
+#!/bin/sh
+# Chrome Native Messaging host 包装脚本。
+# Chrome 拉起 host 时不会传自定义参数，所以参数写在这里；清单的 path 指向本脚本。
+# 本脚本只启动姿态流，不出声、不读键盘：probe 退出后 Chrome 会把清单视为断开。
+set -eu
+DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+
+# --pose-rate 30 是发送间隔下限：AirPods 约 25 Hz，40 ms 一帧不会被丢；
+# 万一样本更密，压到最多约 30 帧/秒，避免把 Native Messaging 塞满。
+exec "$DIR/build/probe" --no-audio --head-tracking motion --pose native --pose-rate 30
