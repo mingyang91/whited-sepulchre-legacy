@@ -75,8 +75,12 @@
     const state = el<HTMLSpanElement>('siteState');
     if (currentHost === null || !HOST_RE.test(currentHost)) { box.hidden = true; return; }
     box.hidden = false;
-    const listed = inList(currentHost, hosts);
-    state.textContent = listed ? `${currentHost} · 已在列表中` : currentHost;
+    const entry = listEntry(currentHost, hosts);
+    const listed = entry !== null;
+    // 子域名靠上级条目命中时写明是哪一条，移除按钮移除的也是这一条
+    const via = entry !== null && listKey(entry) !== currentHost ? `（${listKey(entry)}）` : '';
+    state.textContent = listed ? `${currentHost} · 已在列表中${via}` : currentHost;
+    remove.textContent = via ? `移除 ${listKey(entry ?? '')}` : '移除';
     add.hidden = listed;
     add.textContent = `把 ${currentHost} 加入列表`;
     remove.hidden = !listed;

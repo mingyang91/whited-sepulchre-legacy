@@ -35,8 +35,25 @@ const pageHost = (url: string | undefined): string | null => {
 const sameSite = (a: string | null, b: string): boolean =>
   a !== null && (a === b || a === `www.${b}` || `www.${a}` === b);
 
-const inList = (host: string, hosts: string[]): boolean =>
-  hosts.some((h) => sameSite(host, String(h).replace(/^www\./, '')));
+/** 列表里规范化后的一条域名：去 www.、小写 */
+const listKey = (h: string): string => String(h).trim().replace(/^www\./i, '').toLowerCase();
+
+/**
+ * 命中当前域名的那一条列表项（含子域名，与站点补丁的 *://*.h/* 匹配一致）：
+ * 列表里有 example.com 时，example.com、www.example.com、jp.example.com 都算在列表中。
+ * 没有命中返回 null。
+ */
+const listEntry = (host: string, hosts: string[]): string | null => {
+  const h = listKey(host);
+  if (!h) return null;
+  for (const raw of hosts) {
+    const k = listKey(raw);
+    if (k && (h === k || h.endsWith(`.${k}`))) return raw;
+  }
+  return null;
+};
+
+const inList = (host: string, hosts: string[]): boolean => listEntry(host, hosts) !== null;
 
 /** 用户在文本框里写的一行 -> 域名 */
 const normalizeHostLine = (line: string): string => line.trim()
@@ -50,7 +67,7 @@ const normalizeHostLine = (line: string): string => line.trim()
 const addHost = (hosts: string[], host: string): string[] =>
   inList(host, hosts) ? [...hosts] : [...hosts, host];
 
-/** 移出列表：去掉所有按 inList 规则命中这个域名的条目 */
+/** 移出列表：去掉所有按 inList 规则命中这个域名的条目（在子域名上移除，就是移除它的上级条目） */
 const removeHost = (hosts: string[], host: string): string[] =>
   hosts.filter((h) => !inList(host, [h]));
 
