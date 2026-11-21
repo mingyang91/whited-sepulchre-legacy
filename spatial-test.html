@@ -545,7 +545,7 @@ const HT = {
   ws: null, url: 'ws://127.0.0.1:8765', connected: false, buf: '',
   latestQ: null, latestEuler: null, lastSource: null, bad: 0,
   q0: null, applied: [1, 0, 0, 0], forward: [0, 0, -1], up: [0, 1, 0], scheduled: null,
-  smooth: 'new', tau: null, lastApplyAt: 0, tauLog: [],
+  smooth: 'new', tau: null, lastApplyAt: 0, tauLog: [], lastQ: null, injecting: false,
   sim: false, simT0: 0, simSeq: 0, raf: null,
   stat: { times: [], arrivals: [], offsets: [], lastArrival: 0, frames: 0 }
 };
@@ -591,30 +591,41 @@ function htRecompute() {
 
 /* 平滑时间常数。平滑（旧）档固定 20 ms；跟手（新）档按目标朝向的角速度自适应：
  * 转得快用小常数（跟手），几乎不动用大常数（压掉姿态传感器的抖动）。
+ * 角速度用两个姿态四元数之间的测地夹角算，偏航/俯仰/滚转三个自由度都算进去
+ * （只看 forward 会漏掉绕前向轴的滚转）。
  * dt 夹在 8–50 ms，免得突发帧或长时间空档把角速度算飞。 */
 const SMOOTH_OLD = 0.02, SMOOTH_MIN = 0.004, SMOOTH_MAX = 0.02, OMEGA_REF = 3.0;
-function smoothTau(dChord, dtSec) {
+function qAngle(a, b) {
+  const d = Math.abs(a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]);
+  return 2 * Math.acos(Math.min(1, d));
+}
+function smoothTau(dAngle, dtSec) {
   if (HT.smooth === 'old') return SMOOTH_OLD;
   const dt = Math.min(0.05, Math.max(0.008, dtSec));
-  const omega = dChord / dt;   /* 目标朝向的角速度，rad/s */
+  const omega = dAngle / dt;   /* 目标朝向的角速度，rad/s */
   return SMOOTH_MIN + (SMOOTH_MAX - SMOOTH_MIN) * Math.exp(-omega / OMEGA_REF);
 }
 
-/* 把朝向写进当前 AudioContext 的 AudioListener，用 setTargetAtTime 平滑，时间常数由 smoothTau 选 */
-function htApply(nowMs) {
+/* 把朝向写进当前 AudioContext 的 AudioListener，用 setTargetAtTime 平滑，时间常数由 smoothTau 选。
+ * force 为真时跳过「目标没变就别重排」的判定，换响应档时用得上。 */
+function htApply(nowMs, force) {
   HT.forward = qRotate(HT.applied, [0, 0, -1]);
   HT.up = qRotate(HT.applied, [0, 1, 0]);
+  /* 只有头部追踪真的在跑（已连接或本地模拟）时才动听者；空闲时这一页不碰听者朝向。
+     inject() 是唯一例外，见它的注释。 */
+  if (!htActive() && !HT.injecting) return;
   if (!ctx || !ctx.listener) return;
   const l = ctx.listener, f = HT.forward, u = HT.up;
   if (!l.forwardX) { l.setOrientation(f[0], f[1], f[2], u[0], u[1], u[2]); return; }
   const s = HT.scheduled;
-  if (s && Math.abs(s[0] - f[0]) < 2e-4 && Math.abs(s[1] - f[1]) < 2e-4 && Math.abs(s[2] - f[2]) < 2e-4 &&
+  if (!force && s && Math.abs(s[0] - f[0]) < 2e-4 && Math.abs(s[1] - f[1]) < 2e-4 && Math.abs(s[2] - f[2]) < 2e-4 &&
       Math.abs(s[3] - u[0]) < 2e-4 && Math.abs(s[4] - u[1]) < 2e-4 && Math.abs(s[5] - u[2]) < 2e-4) return;
   const now = nowMs === undefined ? performance.now() : nowMs;
-  /* 目标朝向相对上一次写下去的目标走了多远（弦长）；还没写过（刚接管或刚归零）按整段算 */
-  const dChord = s ? Math.hypot(f[0] - s[0], f[1] - s[1], f[2] - s[2]) : 2;
-  HT.tau = smoothTau(dChord, HT.lastApplyAt ? (now - HT.lastApplyAt) / 1000 : 0.008);
+  /* 相对上一次写下去的姿态转过了多少（四元数夹角）；还没写过（刚接管或刚归零）按最大算 */
+  const dAngle = HT.lastQ ? qAngle(HT.lastQ, HT.applied) : Math.PI;
+  HT.tau = smoothTau(dAngle, HT.lastApplyAt ? (now - HT.lastApplyAt) / 1000 : 0.008);
   HT.lastApplyAt = now;
+  HT.lastQ = HT.applied.slice();
   /* 留最近 1 秒的时间常数，界面上给出这段里最小的那个，让自适应的降档看得见 */
   HT.tauLog.push([now, HT.tau]);
   const cut = now - 1000;
@@ -634,7 +645,7 @@ function htResetListener() {
   HT.applied = [1, 0, 0, 0];
   HT.forward = [0, 0, -1];
   HT.up = [0, 1, 0];
-  HT.tau = null; HT.lastApplyAt = 0; HT.tauLog = [];   /* 下次应用按「刚接管」处理，别拿旧的时间差 */
+  HT.tau = null; HT.lastApplyAt = 0; HT.tauLog = []; HT.lastQ = null;   /* 下次应用按「刚接管」处理，别拿旧的时间差 */
   if (ctx) setListener(ctx);
 }
 function htResetStats() { HT.stat = { times: [], arrivals: [], offsets: [], lastArrival: 0, frames: 0 }; }
@@ -693,8 +704,9 @@ function htReadout() {
   $('htJitter').textContent = jit === null ? '\u2014' : jit.toFixed(1);
   $('htLatency').textContent = lat === null ? '\u2014' : lat.toFixed(1);
   $('htTau').textContent = HT.tau === null ? '\u2014' : (HT.tau * 1000).toFixed(1);
+  /* 窗口按“现在”过滤：姿态源停发后不再写新的时间常数，旧条目不能一直当最近 1 秒算 */
   let tmin = null;
-  for (let i = 0; i < HT.tauLog.length; i++) if (tmin === null || HT.tauLog[i][1] < tmin) tmin = HT.tauLog[i][1];
+  for (let i = 0; i < HT.tauLog.length; i++) if (now - HT.tauLog[i][0] <= 1000 && (tmin === null || HT.tauLog[i][1] < tmin)) tmin = HT.tauLog[i][1];
   $('htTauMin').textContent = tmin === null ? '\u2014' : (tmin * 1000).toFixed(1);
   updateBufferReadout();
   const e = HT.latestEuler;
@@ -790,7 +802,9 @@ function htSetResponse(mode) {
   $('htRespNew').classList.toggle('on', HT.smooth === 'new');
   HT.lastApplyAt = 0;   /* 换档后重新起算，别拿上一档的时间差 */
   HT.tauLog = [];
-  htApply();            /* 立刻按新常数重排一次，正在转的头马上有感 */
+  /* 立刻按新常数重排一次：目标没变也要重排，否则正在收敛的那一段会继续用旧常数走完。
+     空闲（未连接、未模拟）时不动听者朝向。 */
+  if (htActive()) htApply(undefined, true);
   htReadout();
 }
 
@@ -957,13 +971,19 @@ window.__sa = {
       if (want !== HT.sim) htToggleSim();
       return HT.sim;
     },
-    /* 测试用：把一帧姿态按与本机姿态源完全相同的路径喂进页面（htFrame → 立刻写听者），
-       返回帧到达时刻（performance.now()，毫秒）。不建连接、不改连接状态。 */
-    inject: function (frame) { htFrame(frame, 'ws'); return performance.now(); },
+    /* 测试用：把一帧姿态按与本机姿态源完全相同的路径喂进页面（htFrame → 立即写听者），
+       返回帧到达时刻（performance.now()，毫秒）。不建连接、不改连接状态。
+       它会在头部追踪本来关着的时候也写听者朝向（否则量不了响应），这是它唯一的例外。 */
+    inject: function (frame) {
+      HT.injecting = true;
+      try { htFrame(frame, 'ws'); } finally { HT.injecting = false; }
+      return performance.now();
+    },
     /* 当前响应档，与上一次写进听者时用的时间常数 */
     response: function () {
+      const now = performance.now();
       let tmin = null;
-      for (let i = 0; i < HT.tauLog.length; i++) if (tmin === null || HT.tauLog[i][1] < tmin) tmin = HT.tauLog[i][1];
+      for (let i = 0; i < HT.tauLog.length; i++) if (now - HT.tauLog[i][0] <= 1000 && (tmin === null || HT.tauLog[i][1] < tmin)) tmin = HT.tauLog[i][1];
       return {
         mode: HT.smooth, tauMs: HT.tau === null ? null : HT.tau * 1000,
         tauMin1sMs: tmin === null ? null : tmin * 1000,
