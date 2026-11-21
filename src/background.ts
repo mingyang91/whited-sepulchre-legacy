@@ -1,30 +1,24 @@
+// 共用逻辑（SETTINGS_KEY、parseSettings、inList、wsMediaSweep……）在 shared.js；
+// seed.js 由构建从本地 seed-settings.json 生成（gitignore），没有时用代码默认值。
+importScripts('shared.js');
+try { importScripts('seed.js'); } catch { /* 没有本地种子 */ }
+
 const NONE: number = chrome.tabGroups.TAB_GROUP_ID_NONE;
-const SETTINGS_KEY = 'tc.settings';
 const CLOSED_KEY = 'tc.closed';
-const DEFAULTS: Settings = { hosts: ['pornhub.com', 'missav.ws'], escScope: 'current', mode: 'close' };
 
 const getSettings = async (): Promise<Settings> => {
   const stored: Record<string, unknown> = await chrome.storage.sync.get({ [SETTINGS_KEY]: DEFAULTS });
-  const raw = stored[SETTINGS_KEY];
-  if (typeof raw !== 'object' || raw === null) return { ...DEFAULTS };
-  const s = raw as Partial<Settings>;
-  return {
-    hosts: Array.isArray(s.hosts) ? s.hosts.filter((h): h is string => typeof h === 'string') : [...DEFAULTS.hosts],
-    escScope: s.escScope === 'list' ? 'list' : 'current',
-    mode: s.mode === 'collapse' ? 'collapse' : 'close',
-  };
+  return parseSettings(stored[SETTINGS_KEY]);
 };
 
-const hostOf = (url: string | undefined): string | null => {
-  if (!url) return null;
-  try { return new URL(url).hostname.replace(/^www\./, ''); } catch { return null; }
+// 首次安装且 sync 里还没有设置时，用打包进扩展的种子（或代码默认值）初始化
+const seedSettings = async (): Promise<boolean> => {
+  const stored: Record<string, unknown> = await chrome.storage.sync.get(SETTINGS_KEY);
+  if (stored[SETTINGS_KEY] !== undefined) return false;
+  const seed: unknown = typeof wsSeed === 'undefined' ? null : wsSeed;
+  await chrome.storage.sync.set({ [SETTINGS_KEY]: parseSettings(seed ?? DEFAULTS) });
+  return true;
 };
-
-const sameSite = (a: string | null, b: string): boolean =>
-  a !== null && (a === b || a === `www.${b}` || `www.${a}` === b);
-
-const inList = (host: string, hosts: string[]): boolean =>
-  hosts.some((h) => sameSite(host, String(h).replace(/^www\./, '')));
 
 // 站点补丁（离焦守卫 + 网页全屏）按设置里的域名动态注册，document_start 同步注入
 const syncPatchScript = async (): Promise<void> => {
@@ -104,7 +98,9 @@ const switchAway = async (windowId: number, groupId: number): Promise<SwitchOutc
 
     method = 'focus';
     try {
-      await chrome.windows.update(windowId, { focused: true });
+      // 窗口已经在前台就别再 focus：少一次窗口级操作
+      const win = await chrome.windows.get(windowId);
+      if (!win.focused) await chrome.windows.update(windowId, { focused: true });
       await chrome.tabs.update(tab.id ?? -1, { active: true });
     } catch { /* 窗口已关闭 */ }
     await new Promise((r) => setTimeout(r, 80));
@@ -261,6 +257,27 @@ const collectByWindow = async (host: string): Promise<Map<number, chrome.tabs.Ta
   return byWindow;
 };
 
+// 兜底：操作前处于窗口全屏的窗口，若过一会儿（越过 Chrome 长按 Esc 的 1.5 秒计时）
+// 不再全屏，就恢复回去。根因在 content.ts（三连 Esc 改为在松开时才触发）。
+const FULLSCREEN_GUARD_MS = 2000;
+const guardFullscreen = async (windowIds: number[]): Promise<void> => {
+  const before: number[] = [];
+  for (const id of windowIds) {
+    try { if ((await chrome.windows.get(id)).state === 'fullscreen') before.push(id); } catch { /* 已关闭 */ }
+  }
+  if (!before.length) return;
+  setTimeout(() => {
+    void (async () => {
+      for (const id of before) {
+        try {
+          const w = await chrome.windows.get(id);
+          if (w.state !== 'fullscreen') await chrome.windows.update(id, { state: 'fullscreen' });
+        } catch { /* 窗口已关闭 */ }
+      }
+    })();
+  }, FULLSCREEN_GUARD_MS);
+};
+
 const handleCollapse = async (host: string): Promise<CollapseResult> => {
   const settings = await getSettings();
   if (settings.escScope === 'list' && !inList(host, settings.hosts)) {
@@ -268,7 +285,119 @@ const handleCollapse = async (host: string): Promise<CollapseResult> => {
   }
   const byWindow = await collectByWindow(host);
   if (!byWindow.size) return { ok: true, host, mode: settings.mode, count: 0 };
+  await guardFullscreen([...byWindow.keys()]);
   return settings.mode === 'collapse' ? collapseGroup(host, byWindow) : closeGroup(host, byWindow);
+};
+
+/* ================= 全局暂停 / 恢复 ================= */
+
+// 用户自己把被记下的媒体放起来、持续播放这么久，就算用户接手，恢复时不再碰它
+const TAKEOVER_MS = 1000;
+
+const getPause = async (): Promise<PauseState> => {
+  const o: Record<string, unknown> = await chrome.storage.session.get(PAUSE_KEY);
+  return parsePause(o[PAUSE_KEY]);
+};
+
+// 在每个 http(s) 标签的所有 frame（含跨域 iframe）的 MAIN world 里跑 wsMediaSweep
+const sweepAll = async (action: 'pause' | 'resume', token: string): Promise<number> => {
+  const tabs = await chrome.tabs.query({ url: ['http://*/*', 'https://*/*'] });
+  const counts = await Promise.all(tabs.map(async (t): Promise<number> => {
+    if (t.id === undefined || t.discarded) return 0;
+    try {
+      const frames = await chrome.scripting.executeScript({
+        target: { tabId: t.id, allFrames: true },
+        world: 'MAIN',
+        func: wsMediaSweep,
+        args: [action, token, TAKEOVER_MS],
+      });
+      return frames.reduce((n, f) => n + (typeof f.result === 'number' ? f.result : 0), 0);
+    } catch {
+      return 0;   // 错误页、正在卸载的标签拿不到执行环境
+    }
+  }));
+  return counts.reduce((a, b) => a + b, 0);
+};
+
+// 两次切换不能交错：三连空格和 popup 按钮可能几乎同时到
+let pauseChain: Promise<unknown> = Promise.resolve();
+
+const togglePause = (): Promise<PauseResult> => {
+  const run = pauseChain.then(async (): Promise<PauseResult> => {
+    const cur = await getPause();
+    if (!cur.paused) {
+      const token = crypto.randomUUID();
+      // 先落盘再暂停：中途 service worker 被回收，恢复时也还认得这个 token
+      await chrome.storage.session.set({ [PAUSE_KEY]: { paused: true, token, at: Date.now(), count: 0 } });
+      const count = await sweepAll('pause', token);
+      await chrome.storage.session.set({ [PAUSE_KEY]: { paused: true, token, at: Date.now(), count } });
+      return { ok: true, paused: true, count };
+    }
+    const count = await sweepAll('resume', cur.token);
+    await chrome.storage.session.set({ [PAUSE_KEY]: { paused: false, token: '', at: Date.now(), count } });
+    return { ok: true, paused: false, count };
+  });
+  pauseChain = run.catch(() => undefined);
+  return run;
+};
+
+/* ================= 工具栏图标 ================= */
+
+const ICON_TITLE: Record<IconState, string> = {
+  normal: 'whited sepulchre',
+  listed: 'whited sepulchre · 当前域名在列表中',
+  muted: 'whited sepulchre · 全局暂停中',
+};
+
+const iconPaths = (state: IconState): Record<string, string> => ({
+  16: `icons/${state}-16.png`,
+  32: `icons/${state}-32.png`,
+  48: `icons/${state}-48.png`,
+  128: `icons/${state}-128.png`,
+});
+
+// 每个窗口的活动标签按自己的域名设图标；全局（无 tabId）图标只跟暂停状态走，
+// 这样暂停期间新开的标签在第一次刷新之前也是静音样式
+// 最近一次给每个标签设的图标状态（-1 是全局图标），排查和 smoke 测试用
+const iconLog = new Map<number, IconState>();
+
+const refreshIcons = async (): Promise<void> => {
+  const [{ hosts }, pause] = await Promise.all([getSettings(), getPause()]);
+  const base: IconState = pause.paused ? 'muted' : 'normal';
+  iconLog.clear();
+  iconLog.set(-1, base);
+  const jobs: Promise<void>[] = [
+    chrome.action.setIcon({ path: iconPaths(base) }),
+    chrome.action.setTitle({ title: ICON_TITLE[base] }),
+  ];
+  for (const t of await chrome.tabs.query({ active: true })) {
+    if (t.id === undefined) continue;
+    const host = pageHost(t.url ?? t.pendingUrl);
+    const state = iconState(pause.paused, host !== null && inList(host, hosts));
+    iconLog.set(t.id, state);
+    jobs.push(chrome.action.setIcon({ tabId: t.id, path: iconPaths(state) }));
+    jobs.push(chrome.action.setTitle({ tabId: t.id, title: ICON_TITLE[state] }));
+  }
+  await Promise.allSettled(jobs);
+};
+
+// 一串事件常常挨着来（切窗口 = 失焦 + 得焦 + 激活），合并成一次刷新
+let iconTimer: ReturnType<typeof setTimeout> | null = null;
+const scheduleIcons = (): void => {
+  if (iconTimer !== null) clearTimeout(iconTimer);
+  iconTimer = setTimeout(() => { iconTimer = null; void refreshIcons(); }, 30);
+};
+
+/* ================= 列表：加入 / 移出当前域名 ================= */
+
+const handleList = async (action: 'add' | 'remove', rawHost: string): Promise<ListResult> => {
+  const host = normalizeHostLine(rawHost);
+  if (!HOST_RE.test(host)) return { ok: false, error: 'bad-host', host };
+  const s = await getSettings();
+  const hosts = action === 'add' ? addHost(s.hosts, host) : removeHost(s.hosts, host);
+  await chrome.storage.sync.set({ [SETTINGS_KEY]: { ...s, hosts } });
+  await refreshIcons();
+  return { ok: true, host, listed: inList(host, hosts) };
 };
 
 chrome.runtime.onMessage.addListener((message: unknown, _sender, reply) => {
@@ -276,9 +405,12 @@ chrome.runtime.onMessage.addListener((message: unknown, _sender, reply) => {
   const msg = message as { type?: unknown; host?: unknown };
   const host = typeof msg.host === 'string' ? msg.host.replace(/^www\./, '') : '';
 
-  let run: Promise<CollapseResult | RestoreResult> | null = null;
+  let run: Promise<CollapseResult | RestoreResult | PauseResult | ListResult> | null = null;
   if (msg.type === 'collapse') run = handleCollapse(host);
   else if (msg.type === 'restore') run = restoreLast();
+  else if (msg.type === 'pause-toggle') run = togglePause();
+  else if (msg.type === 'list-add') run = handleList('add', host);
+  else if (msg.type === 'list-remove') run = handleList('remove', host);
   if (!run) return;
 
   run.then(
@@ -288,8 +420,25 @@ chrome.runtime.onMessage.addListener((message: unknown, _sender, reply) => {
   return true;   // 异步回复
 });
 
-chrome.runtime.onInstalled.addListener(() => { void syncPatchScript(); });
-chrome.runtime.onStartup.addListener(() => { void syncPatchScript(); });
-chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === 'sync' && SETTINGS_KEY in changes) void syncPatchScript();
+chrome.runtime.onInstalled.addListener((details) => {
+  void (async () => {
+    if (details.reason === 'install') {
+      try { await seedSettings(); } catch { /* sync 不可用时退回默认值 */ }
+    }
+    await syncPatchScript();
+    await refreshIcons();
+  })();
 });
+chrome.runtime.onStartup.addListener(() => { void syncPatchScript(); scheduleIcons(); });
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === 'sync' && SETTINGS_KEY in changes) { void syncPatchScript(); scheduleIcons(); }
+  if (area === 'session' && PAUSE_KEY in changes) scheduleIcons();
+});
+
+chrome.tabs.onActivated.addListener(scheduleIcons);
+chrome.tabs.onUpdated.addListener((_id, info) => {
+  if (info.url !== undefined || info.status === 'loading') scheduleIcons();
+});
+chrome.windows.onFocusChanged.addListener(scheduleIcons);
+// service worker 每次被唤醒都对一遍图标（重启后 tab 级图标可能已丢）
+scheduleIcons();

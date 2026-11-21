@@ -2,3 +2,4 @@ node_modules/
 build/
 .DS_Store
 seed-settings.json
+seed.js

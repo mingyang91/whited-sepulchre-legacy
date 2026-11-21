@@ -83,9 +83,54 @@ interface LoudState {
   media: number;
 }
 
+/** 工具栏图标的三种状态，优先级 muted > listed > normal */
+type IconState = 'normal' | 'listed' | 'muted';
+
+/** 全局暂停模式，存在 chrome.storage.session（浏览器重启即清空） */
+interface PauseState {
+  paused: boolean;
+  /** 本次暂停的标识，恢复时只认带这个标识的记录 */
+  token: string;
+  at: number;
+  /** 进入暂停时实际暂停了多少个媒体 */
+  count: number;
+}
+
+/** 某个 frame 里被全局暂停记下的一个媒体元素 */
+interface WsHoldEntry {
+  token: string;
+  onPlay: () => void;
+}
+
+/** 后台回给 popup 的暂停结果 */
+interface PauseResult {
+  ok: boolean;
+  paused: boolean;
+  count: number;
+  error?: string;
+}
+
+/** 后台回给 popup 的“加入/移出列表”结果 */
+interface ListResult {
+  ok: boolean;
+  host?: string;
+  listed?: boolean;
+  error?: string;
+}
+
+/** 构建时从 seed-settings.json 生成的 seed.js 写进的全局变量（可能不存在） */
+declare var wsSeed: unknown;
+
+/** service worker 的 importScripts（DOM lib 里没有） */
+declare function importScripts(...urls: string[]): void;
+
 interface Window {
   /** main-core 暴露给 background 的暂停入口 */
   __tcPause?: () => number;
+  /** main-core 记下的全部媒体元素（含不在 DOM 上的 new Audio()） */
+  __wsMedia?: () => HTMLMediaElement[];
+  /** 全局暂停在本 frame 里记下的媒体（wsMediaSweep 维护） */
+  __wsHold?: Map<HTMLMediaElement, WsHoldEntry>;
   /** main-core 的调试钩子 */
   __wsLoud?: () => LoudState;
 }
