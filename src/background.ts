@@ -359,6 +359,204 @@ const togglePause = (): Promise<PauseResult> => {
   return run;
 };
 
+/* ================= 按标签页定位的空间音频 ================= */
+
+// 上一次发给每个标签的方位；-1 表示「已关掉（on: false）」，没记过就是 undefined。
+// 只在内存里：service worker 被回收后是空的，下一次重算会给所有标签补一遍，不会留下旧方位。
+const PLACE_OFF = -1;
+const lastPlaced = new Map<number, number>();
+
+const sendPlace = async (tabId: number, on: boolean, az: number): Promise<boolean> => {
+  const message: WsPlaceMessage = { type: 'ws-place', on, az, el: 0 };
+  try {
+    await chrome.tabs.sendMessage(tabId, message);
+    return true;
+  } catch {
+    return false;   // chrome:// 这类没有内容脚本的标签
+  }
+};
+
+// 正在发声的标签，按标签 index 排序（同一组标签每次算出的方位一致）；跨窗口时 index 相同的按窗口排
+const audibleTabs = async (): Promise<chrome.tabs.Tab[]> => {
+  const tabs = await chrome.tabs.query({ audible: true });
+  return tabs
+    .filter((t) => t.id !== undefined && !t.discarded)
+    .sort((a, b) => (a.index - b.index) || (a.windowId - b.windowId));
+};
+
+// 要不要真的插 panner：只有两路以上同时在发声才值得。只发声一路时它本来就在正前，
+// 过一遍 HRTF 只会把立体声磨成单声道、还改音色，什么也没换来，不如让它直连。
+const spatialise = (settings: Settings, audibleCount: number): boolean =>
+  settings.spatial && audibleCount >= 2;
+
+// 按当前的可听集合重算方位，只给方位变了的标签发一条 ws-place。
+const syncSpatial = async (): Promise<number> => {
+  const [settings, audible, all] = await Promise.all([getSettings(), audibleTabs(), chrome.tabs.query({})]);
+  const on = spatialise(settings, audible.length);
+  const azimuths = on ? spatialAzimuths(audible.length) : [];
+  const want = new Map<number, number>();
+  audible.forEach((t, i) => { if (t.id !== undefined) want.set(t.id, azimuths[i] ?? 0); });
+
+  let sent = 0;
+  await Promise.all(all.map(async (t) => {
+    const id = t.id;
+    if (id === undefined || t.discarded) return;
+    const target = on ? want.get(id) : undefined;
+    const prev = lastPlaced.get(id);
+    if (target === undefined ? prev === PLACE_OFF : prev === target) return;   // 没变化
+    const ok = await sendPlace(id, target !== undefined, target ?? 0);
+    lastPlaced.set(id, target ?? PLACE_OFF);
+    if (ok) sent++;
+  }));
+  return sent;
+};
+
+// content script 启动时来问自己的方位。不走 lastPlaced：标签刷新前后 id 不变，
+// 页面里的音频图却是全新的，必须每次都按当前的可听集合算一条发回去。
+const handleSpatialHello = async (tabId: number): Promise<SpatialReply> => {
+  const [settings, audible] = await Promise.all([getSettings(), audibleTabs()]);
+  const at = audible.findIndex((t) => t.id === tabId);
+  // 设置里关掉、或只有这一路在发声时一律 on: false：这个标签回到直连
+  const on = spatialise(settings, audible.length) && at >= 0;
+  const az = on ? spatialAzimuths(audible.length)[at] ?? 0 : 0;
+  lastPlaced.set(tabId, on ? az : PLACE_OFF);
+  await sendPlace(tabId, on, az);
+  // 新标签页顺手拿一帧最新的头部姿态，不用等下一帧原生数据
+  const pose = poseEnabled && latestPose ? { q: [...latestPose.q], t: latestPose.t } : null;
+  return { ok: true, on, az, pose };
+};
+
+/* ================= 头部追踪（Native Messaging） =================
+   host 与扩展之间是 Chrome 的 Native Messaging：两端都是 4 字节小端长度 + UTF-8 JSON。
+   connectNative 把 host 的帧去掉长度头后作为对象交给 onMessage，所以扩展侧看到的是已经切好的对象；
+   真正需要处理跨 chunk 切帧的是 host 读 stdin 的那一侧（tools/sim-pose.mjs 的 createFrameParser，
+   test/unit.mjs 里逐字节喂给它验证过）。这里做的是逐帧校验与广播。
+   host 不在是默认状态：只有设置打开才连接，失败静默退避，不写日志。 */
+
+const NATIVE_HOST = 'com.whitedsepulchre.spatial_probe';
+// 1s -> 5s -> 30s -> 5min，之后保持 5min
+const POSE_RETRY_MS = [1000, 5000, 30000, 300000];
+
+let posePort: chrome.runtime.Port | null = null;
+let poseEnabled = false;
+let poseRetry = 0;
+let poseTimer: ReturnType<typeof setTimeout> | null = null;
+let latestPose: { q: number[]; t: number } | null = null;
+// 广播用的标签 id 缓存：25–60 帧/秒不适合每帧都查一次 tabs
+let poseTabs: number[] = [];
+
+const refreshPoseTabs = async (): Promise<void> => {
+  try {
+    const ids: number[] = [];
+    for (const t of await chrome.tabs.query({})) {
+      if (t.id !== undefined && !t.discarded) ids.push(t.id);
+    }
+    poseTabs = ids;
+  } catch {
+    poseTabs = [];
+  }
+};
+
+const poseFromHost = (raw: unknown): { q: number[]; t: number } | null => {
+  if (typeof raw !== 'object' || raw === null) return null;
+  const m = raw as { q?: unknown; t?: unknown };
+  if (!Array.isArray(m.q) || m.q.length !== 4) return null;
+  const q = m.q as number[];
+  if (!q.every((v) => typeof v === 'number' && Number.isFinite(v))) return null;
+  if (typeof m.t !== 'number' || !Number.isFinite(m.t)) return null;
+  return { q: [...q], t: m.t };
+};
+
+const postPose = (message: WsPoseMessage): void => {
+  for (const id of poseTabs) {
+    // 没有内容脚本的标签（chrome://、扩展页）会 reject，静默跳过
+    chrome.tabs.sendMessage(id, message).catch(() => undefined);
+  }
+};
+
+const broadcastPose = (pose: { q: number[]; t: number }): void => {
+  latestPose = pose;
+  postPose({ type: 'ws-pose', q: [...pose.q], t: pose.t });
+};
+
+const broadcastReset = (): void => {
+  latestPose = null;
+  const message: WsPoseMessage = { type: 'ws-pose', q: null, t: 0 };
+  // 先按缓存发一遍，再刷新一次列表补上刚打开的标签
+  postPose(message);
+  void refreshPoseTabs().then(() => postPose(message));
+};
+
+const stopPosePort = (): void => {
+  if (poseTimer !== null) {
+    clearTimeout(poseTimer);
+    poseTimer = null;
+  }
+  const p = posePort;
+  posePort = null;
+  if (p) {
+    try { p.disconnect(); } catch { /* 已经断开 */ }
+  }
+};
+
+const schedulePoseRetry = (): void => {
+  if (!poseEnabled || poseTimer !== null) return;
+  const delay = POSE_RETRY_MS[Math.min(poseRetry, POSE_RETRY_MS.length - 1)] ?? 300000;
+  poseRetry++;
+  poseTimer = setTimeout(() => {
+    poseTimer = null;
+    connectPose();
+  }, delay);
+};
+
+const connectPose = (): void => {
+  if (!poseEnabled || posePort) return;
+  let port: chrome.runtime.Port;
+  try {
+    port = chrome.runtime.connectNative(NATIVE_HOST);
+  } catch {
+    schedulePoseRetry();
+    return;
+  }
+  posePort = port;
+  port.onMessage.addListener((raw: unknown) => {
+    const pose = poseFromHost(raw);
+    if (!pose) return;
+    poseRetry = 0;   // 真的收到帧才算连上，重置退避
+    broadcastPose(pose);
+  });
+  port.onDisconnect.addListener(() => {
+    // 读一次 lastError，避免 Chrome 当成未处理的错误；host 不在就安静重连
+    void chrome.runtime.lastError;
+    if (posePort === port) posePort = null;
+    if (poseEnabled) schedulePoseRetry();
+  });
+};
+
+const setHeadTracking = (on: boolean): void => {
+  if (on === poseEnabled) {
+    if (on && !posePort) connectPose();
+    return;
+  }
+  poseEnabled = on;
+  if (on) {
+    poseRetry = 0;
+    void refreshPoseTabs();
+    connectPose();
+  } else {
+    stopPosePort();
+    broadcastReset();
+  }
+};
+
+const syncHeadTrackingSetting = async (): Promise<void> => {
+  const s = await getSettings();
+  setHeadTracking(s.headTracking);
+};
+
+void refreshPoseTabs();
+void syncHeadTrackingSetting();
+
 /* ================= 工具栏图标 ================= */
 
 const ICON_TITLE: Record<IconState, string> = {
@@ -418,17 +616,24 @@ const handleList = async (action: 'add' | 'remove', rawHost: string): Promise<Li
   return { ok: true, host, listed: inList(host, hosts) };
 };
 
-chrome.runtime.onMessage.addListener((message: unknown, _sender, reply) => {
+chrome.runtime.onMessage.addListener((message: unknown, sender, reply) => {
   if (typeof message !== 'object' || message === null) return;
   const msg = message as { type?: unknown; host?: unknown };
   const host = typeof msg.host === 'string' ? msg.host.replace(/^www\./, '') : '';
 
-  let run: Promise<CollapseResult | RestoreResult | PauseResult | ListResult> | null = null;
+  let run: Promise<CollapseResult | RestoreResult | PauseResult | ListResult | SpatialReply> | null = null;
   if (msg.type === 'collapse') run = handleCollapse(host);
   else if (msg.type === 'restore') run = restoreLast();
   else if (msg.type === 'pause-toggle') run = togglePause();
   else if (msg.type === 'list-add') run = handleList('add', host);
   else if (msg.type === 'list-remove') run = handleList('remove', host);
+  else if (msg.type === 'spatial-hello') {
+    // 谁发的就回谁的方位：sender.tab 只有内容脚本发来的消息才有
+    const tabId = sender.tab?.id;
+    run = tabId === undefined
+      ? Promise.resolve<SpatialReply>({ ok: false, on: false, az: 0, error: 'no-tab' })
+      : handleSpatialHello(tabId);
+  }
   if (!run) return;
 
   run.then(
@@ -447,15 +652,33 @@ chrome.runtime.onInstalled.addListener((details) => {
     await refreshIcons();
   })().catch(() => undefined);
 });
-chrome.runtime.onStartup.addListener(() => { void syncPatchScript(); scheduleIcons(); });
+chrome.runtime.onStartup.addListener(() => { void syncPatchScript(); scheduleIcons(); void syncHeadTrackingSetting(); });
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === 'sync' && SETTINGS_KEY in changes) { void syncPatchScript(); scheduleIcons(); }
+  // 设置里的空间音频开关改了要立刻生效
+  if (area === 'sync' && SETTINGS_KEY in changes) {
+    void syncPatchScript();
+    scheduleIcons();
+    void syncSpatial();
+    // 头部追踪：打开才连 host；关掉立刻断开并让所有页面把 listener 复位
+    setHeadTracking(parseSettings(changes[SETTINGS_KEY]?.newValue).headTracking);
+  }
   if (area === 'session' && PAUSE_KEY in changes) scheduleIcons();
 });
 
+chrome.tabs.onCreated.addListener(() => { void refreshPoseTabs(); });
 chrome.tabs.onActivated.addListener(scheduleIcons);
 chrome.tabs.onUpdated.addListener((_id, info) => {
-  if (info.url !== undefined || info.status === 'loading') scheduleIcons();
+  if (info.url !== undefined || info.status === 'loading') {
+    scheduleIcons();
+    void refreshPoseTabs();
+  }
+  if (info.audible !== undefined) void syncSpatial();
+});
+// 关掉的标签要腾出它的位置，也让剩下的标签重排一次
+chrome.tabs.onRemoved.addListener((tabId) => {
+  lastPlaced.delete(tabId);
+  void refreshPoseTabs();
+  void syncSpatial();
 });
 chrome.windows.onFocusChanged.addListener(scheduleIcons);
 // service worker 每次被唤醒都对一遍图标（重启后 tab 级图标可能已丢）

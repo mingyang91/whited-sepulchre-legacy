@@ -32,14 +32,32 @@
             return;
         box.value = filled = hosts.join('\n');
     };
+    const spatial = el('spatial');
+    const headTracking = el('headTracking');
     const fillForm = (s) => {
         el('hosts').value = filled = s.hosts.join('\n');
+        spatial.checked = s.spatial;
+        headTracking.checked = s.headTracking;
         const scope = document.querySelector(`input[name="scope"][value="${s.escScope === 'list' ? 'list' : 'current'}"]`);
         if (scope)
             scope.checked = true;
         const mode = document.querySelector(`input[name="mode"][value="${s.mode === 'collapse' ? 'collapse' : 'close'}"]`);
         if (mode)
             mode.checked = true;
+    };
+    /* ---------- 空间音频开关 ---------- */
+    // 勾上 / 取消立刻写进 storage：后台的 storage.onChanged 会重算并重发方位，不用等「保存」
+    spatial.onchange = async () => {
+        const s = await readSettings();
+        await chrome.storage.sync.set({ [SETTINGS_KEY]: { ...s, spatial: spatial.checked } });
+        show(spatial.checked ? '空间音频已开启' : '空间音频已关闭', true);
+    };
+    /* ---------- 头部追踪开关 ---------- */
+    // 勾上 / 取消立刻写进 storage：后台据此连 / 断 native host，取消时还会广播复位
+    headTracking.onchange = async () => {
+        const s = await readSettings();
+        await chrome.storage.sync.set({ [SETTINGS_KEY]: { ...s, headTracking: headTracking.checked } });
+        show(headTracking.checked ? '头部追踪已开启（需要本机程序）' : '头部追踪已关闭', true);
     };
     /* ---------- 全局暂停 ---------- */
     const pauseState = el('pauseState');
@@ -130,6 +148,12 @@
     chrome.storage.onChanged.addListener((changes, area) => {
         if (area === 'session' && PAUSE_KEY in changes)
             void refreshPause();
+        // 别的窗口 / 别处改了设置：跟上开关的状态，别显示成相反的
+        if (area === 'sync' && SETTINGS_KEY in changes) {
+            const s = parseSettings(changes[SETTINGS_KEY]?.newValue);
+            spatial.checked = s.spatial;
+            headTracking.checked = s.headTracking;
+        }
     });
     el('save').onclick = async () => {
         const hosts = [...new Set(el('hosts').value.split(/[\s,]+/).map(normalizeHostLine).filter(Boolean))];
@@ -145,6 +169,9 @@
                 hosts,
                 escScope: scope ? scope.value : 'current',
                 mode: mode ? mode.value : 'close',
+                // 不带上它们的话，「保存」会把这两个开关按默认值（空间音频开、头部追踪关）重置
+                spatial: spatial.checked,
+                headTracking: headTracking.checked,
             }),
         });
         filled = el('hosts').value;

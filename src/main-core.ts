@@ -59,12 +59,24 @@
 
   let ctx: AudioContext | null = null;
   let limiter: DynamicsCompressorNode | null = null;
+  // 空间音频：后台按可听标签分配方位，这里在 gain 与限幅器之间插 / 拆一个 panner
+  let panner: PannerNode | null = null;
+  let spatialOn = false;
+  let spatialAz = 0;
+  let spatialEl = 0;
   let myDb = -100;
   let shownDb = -100;
   let lastTarget = 1;
   let lastCount = 0;
   let audioUntil = 0;
   let countUntil = 0;
+  // 头部姿态：只改 AudioContext.listener 的 forward/up，声像节点的位置仍按标签方位算。
+  // 没有 AudioContext 时只记住最近一帧，不为了姿态去建 context。
+  let poseBasisNow: PoseBasis | null = null;
+  let poseQ: number[] | null = null;
+  let poseT: number | null = null;
+  let poseFrames = 0;
+  let poseArrival: number | null = null;
 
   // 收到任何一路心跳都走这里：响度掉下去时把“可听”状态保持 holdMs，避免行和计数抖
   const learn = (entry: BoardEntry): void => {
@@ -90,10 +102,99 @@
 
   window.addEventListener('message', (e: MessageEvent) => {
     if (e.source !== window) return;
-    const d = e.data as { __tc?: string; board?: Record<string, BoardEntry> } | null;
-    if (!d || d.__tc !== 'board' || !d.board) return;
-    for (const v of Object.values(d.board)) if (v && typeof v.ts === 'number') learn(v);
+    const d = e.data as {
+      __tc?: string;
+      board?: Record<string, BoardEntry>;
+      on?: unknown;
+      az?: unknown;
+      el?: unknown;
+      q?: unknown;
+      t?: unknown;
+    } | null;
+    if (!d) return;
+    if (d.__tc === 'board' && d.board) {
+      for (const v of Object.values(d.board)) if (v && typeof v.ts === 'number') learn(v);
+      return;
+    }
+    // 后台 -> content -> 这里：头部姿态。q 为 null 表示复位到正前方。
+    // 不推欧拉角，把规范基向量 (0,0,-1) 与 (0,1,0) 用四元数旋出来的结果直接给 listener。
+    if (d.__tc === 'pose') { applyPose(d.q, d.t); return; }
+    // 后台 -> content -> 这里：这一路该放在哪个方位（content.ts 的转发）。
+    // 方位角夹回 [-60, 60]：本版只做前方弧线，越界的值一律当正前处理
+    if (d.__tc === 'place') {
+      const el = typeof d.el === 'number' && Number.isFinite(d.el) ? d.el : 0;
+      const raw = typeof d.az === 'number' && Number.isFinite(d.az) ? d.az : 0;
+      setSpatial(d.on === true, Math.max(-MAX_AZ, Math.min(MAX_AZ, raw)), el);
+    }
   });
+
+  /* ================= 2c. 头部姿态 -> AudioListener =================
+     原生 host 送 [w,x,y,z] 四元数，坐标系 -Z 前、+Y 上。这里不推欧拉角：
+     把 (0,0,-1) 与 (0,1,0) 用四元数旋出来，直接写 listener 的 forward / up。
+     声像节点的位置仍由标签页方位决定，转头不会挪动声源，只会挪动听者。 */
+  // setTargetAtTime 的时间常数（秒）。4 ms 是实测折中（headless CfT，25 Hz 姿态帧，5 ms 采样
+  // listener.forward）：yaw 60° 阶跃的 95% 响应从 20 ms 的 61 ms 降到 18 ms；代价是匀速转头时
+  // 帧间阶梯抖动的峰峰值从 1.2° 升到 2.7°。再降到 2 ms 抖动升到 3.4°、响应只再快 5 ms。
+  const POSE_TAU = 0.004;
+  const IDENTITY_BASIS: PoseBasis = { q: [1, 0, 0, 0], forward: [0, 0, -1], up: [0, 1, 0] };
+
+  const quatBasis = (raw: unknown): PoseBasis | null => {
+    if (!Array.isArray(raw) || raw.length !== 4) return null;
+    const w = raw[0];
+    const x = raw[1];
+    const y = raw[2];
+    const z = raw[3];
+    if (typeof w !== 'number' || !Number.isFinite(w) ||
+        typeof x !== 'number' || !Number.isFinite(x) ||
+        typeof y !== 'number' || !Number.isFinite(y) ||
+        typeof z !== 'number' || !Number.isFinite(z)) return null;
+    const n = Math.hypot(w, x, y, z);
+    if (!(n > 1e-9)) return null;
+    const qw = w / n;
+    const qx = x / n;
+    const qy = y / n;
+    const qz = z / n;
+    // v' = v + 2w(q × v) + 2q × (q × v)
+    const rotate = (vx: number, vy: number, vz: number): [number, number, number] => {
+      const tx = 2 * (qy * vz - qz * vy);
+      const ty = 2 * (qz * vx - qx * vz);
+      const tz = 2 * (qx * vy - qy * vx);
+      return [
+        vx + qw * tx + (qy * tz - qz * ty),
+        vy + qw * ty + (qz * tx - qx * tz),
+        vz + qw * tz + (qx * ty - qy * tx),
+      ];
+    };
+    return {
+      q: [qw, qx, qy, qz],
+      forward: rotate(0, 0, -1),
+      up: rotate(0, 1, 0),
+    };
+  };
+
+  const orientListener = (c: AudioContext, basis: PoseBasis): void => {
+    const at = c.currentTime;
+    const l = c.listener;
+    l.forwardX.setTargetAtTime(basis.forward[0], at, POSE_TAU);
+    l.forwardY.setTargetAtTime(basis.forward[1], at, POSE_TAU);
+    l.forwardZ.setTargetAtTime(basis.forward[2], at, POSE_TAU);
+    l.upX.setTargetAtTime(basis.up[0], at, POSE_TAU);
+    l.upY.setTargetAtTime(basis.up[1], at, POSE_TAU);
+    l.upZ.setTargetAtTime(basis.up[2], at, POSE_TAU);
+  };
+
+  const applyPose = (raw: unknown, rawT: unknown): void => {
+    // q: null 是“没有姿态”的显式复位；缺字段或坏值是坏消息，忽略，不当成复位
+    const basis = raw === null ? IDENTITY_BASIS : quatBasis(raw);
+    if (!basis) return;
+    poseBasisNow = basis;
+    poseQ = raw === null ? null : [...basis.q];
+    poseT = typeof rawT === 'number' && Number.isFinite(rawT) ? rawT : null;
+    poseFrames++;
+    poseArrival = performance.now();
+    // 只在已有 context 时更新；没有就等 ensureCtx（attach 媒体时）再补上这一帧
+    if (ctx) orientListener(ctx, basis);
+  };
 
   const ensureCtx = (): AudioContext => {
     if (ctx) return ctx;
@@ -107,6 +208,8 @@
     lim.connect(c.destination);
     ctx = c;
     limiter = lim;
+    // context 是后来才建的：把已经收到的那一帧姿态补上，不为此提前创建 context
+    if (poseBasisNow) orientListener(c, poseBasisNow);
     return c;
   };
 
@@ -117,6 +220,65 @@
     if (/^(blob|data):/.test(cs)) return true;
     if (el.crossOrigin === 'anonymous' || el.crossOrigin === 'use-credentials') return true;
     try { return new URL(cs, location.href).origin === location.origin; } catch { return false; }
+  };
+
+  /* ================= 2b. 按标签页定位的空间音频 ================= */
+  // 只有正在发声的标签页拿非零方位（后台决定），别的标签页留在正前。方位只做水平弧线，
+  // 仰角恒为 0。panner 插在 gain 与限幅器之间，响度均衡那一套完全不碰。
+  // 本文件是经典脚本，用不到 shared.js 的常量，这里重写一遍上限（与 shared.ts 的 SPATIAL_MAX_AZ 一致）
+  const MAX_AZ = 60;
+
+  // 位置用指数平滑走过去（时间常数 0.05 秒），方位改变时不会有咔哒声
+  const placeAt = (p: PannerNode, az: number, el: number, t: number): void => {
+    const a = az * Math.PI / 180;
+    const e = el * Math.PI / 180;
+    p.positionX.setTargetAtTime(Math.sin(a) * Math.cos(e), t, 0.05);
+    p.positionY.setTargetAtTime(Math.sin(e), t, 0.05);
+    p.positionZ.setTargetAtTime(-Math.cos(a) * Math.cos(e), t, 0.05);   // -Z 是正前方
+  };
+
+  // 一个页面里所有媒体的 gain 共用同一个 panner。它只在这里建一次，也只在建的时候 connect 一次：
+  // 重复 connect 同一对节点会让信号按连接的条数叠上去。
+  const ensurePanner = (): PannerNode => {
+    if (panner) return panner;
+    const c = ensureCtx();
+    const p = c.createPanner();
+    p.panningModel = 'HRTF';
+    p.rolloffFactor = 0;            // 只要方向，不要距离衰减
+    p.channelCount = 1;             // 先混成单声道再定位：HRTF 本来就是双耳卷积，输入越少越干净
+    p.channelCountMode = 'explicit';
+    placeAt(p, spatialAz, spatialEl, c.currentTime);
+    if (limiter) p.connect(limiter);
+    panner = p;
+    return p;
+  };
+
+  const dropPanner = (): void => {
+    if (!panner) return;
+    try { panner.disconnect(); } catch { /* 已经断开 */ }
+    panner = null;
+  };
+
+  // 一个媒体的 gain 接到限幅器：开着空间音频就走 panner，关掉就直连。
+  // 改接线前先断开 gain 的所有输出，免得接成两条路把音量叠上去。
+  const wire = (rec: Rec): void => {
+    if (!ctx || !limiter) return;
+    try { rec.gain.disconnect(); } catch { /* 还没连过 */ }
+    if (!spatialOn) { rec.gain.connect(limiter); return; }
+    const p = ensurePanner();
+    placeAt(p, spatialAz, spatialEl, ctx.currentTime);
+    rec.gain.connect(p);
+  };
+
+  const setSpatial = (on: boolean, az: number, el: number): void => {
+    if (on === spatialOn && az === spatialAz && el === spatialEl) return;   // 重复消息不重排一遍
+    spatialOn = on;
+    spatialAz = az;
+    spatialEl = el;
+    if (!on) dropPanner();
+    if (!ctx || !limiter) return;   // 音频图还没建起来：attach 时按当前状态接线
+    if (on) placeAt(ensurePanner(), az, el, ctx.currentTime);
+    for (const rec of attached.values()) wire(rec);
   };
 
   const attach = (el: HTMLMediaElement): void => {
@@ -133,8 +295,9 @@
     gain.gain.value = 1;
     src.connect(an);
     an.connect(gain);
-    gain.connect(lim);
-    attached.set(el, { an, gain, buf: new Float32Array(an.fftSize), last: 1 });
+    const rec: Rec = { an, gain, buf: new Float32Array(an.fftSize), last: 1 };
+    attached.set(el, rec);
+    wire(rec);
   };
 
   const tick = (): void => {
@@ -295,6 +458,42 @@
   };
   if (document.readyState === 'complete') start();
   else window.addEventListener('load', start, { once: true });
+
+  // 空间音频的只读快照：返回的必须是能结构化克隆的普通值，别把 AudioNode 本身塞进去
+  window.__wsSpatial = (): SpatialState => {
+    const node = panner;
+    if (!node) return { on: spatialOn, az: spatialAz, el: spatialEl, panners: [] };
+    const one: SpatialPannerState = {
+      panningModel: node.panningModel,
+      channelCount: node.channelCount,
+      channelCountMode: node.channelCountMode,
+      rolloffFactor: node.rolloffFactor,
+      // setTargetAtTime 是渐变的：这几个值是读的那一刻正在生效的位置
+      x: node.positionX.value,
+      y: node.positionY.value,
+      z: node.positionZ.value,
+    };
+    return {
+      on: spatialOn,
+      az: spatialAz,
+      el: spatialEl,
+      panners: [...attached.keys()].map(() => ({ ...one })),
+    };
+  };
+
+  // 头部姿态的只读快照：listener 的当前 forward/up 是 setTargetAtTime 过渡中的值
+  window.__wsHead = (): HeadState => {
+    const l = ctx?.listener;
+    return {
+      q: poseQ ? [...poseQ] : null,
+      t: poseT,
+      frames: poseFrames,
+      lastArrival: poseArrival,
+      hasCtx: ctx !== null,
+      forward: l ? [l.forwardX.value, l.forwardY.value, l.forwardZ.value] : null,
+      up: l ? [l.upX.value, l.upY.value, l.upZ.value] : null,
+    };
+  };
 
   window.__wsLoud = (): LoudState => ({
     db: myDb,

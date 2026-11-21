@@ -2,6 +2,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { createContext, runInContext } from 'node:vm';
 import { EXT_ID, SPACE, attachWorker, openPage, sleep } from './chrome.mjs';
+import { loadShared } from './unit.mjs';
 
 const ROOT = new URL('..', import.meta.url).pathname;
 
@@ -210,4 +211,281 @@ export async function e2e(c, worker, check, port) {
   const still = await W(`chrome.tabs.query({}).then((ts) => ts.some((t) => t.url === ${JSON.stringify(synthUrl)}))`);
   const result = still ? await c.eval('document.documentElement.dataset.tcResult ?? null', S.sessionId) : 'tab-closed';
   check('页面合成的三连 Esc 不触发关闭', still === true && result === null, { still, result });
+
+  /* ---------- 按标签页定位的空间音频 ---------- */
+  const shared = loadShared();
+  const spatial = (id) => W(`chrome.scripting.executeScript({ target: { tabId: ${id} }, world: 'MAIN',
+      func: () => (typeof window.__wsSpatial === 'function' ? window.__wsSpatial() : null) })
+    .then((fs) => fs[0]?.result ?? null)`);
+  const loud = (id) => W(`chrome.scripting.executeScript({ target: { tabId: ${id} }, world: 'MAIN',
+      func: () => (typeof window.__wsLoud === 'function' ? window.__wsLoud() : null) })
+    .then((fs) => fs[0]?.result ?? null)`);
+  // 后台发给标签页的正是这一条（content 再转给页面），所以直接发等于跳过分配那一步
+  const place = (id, on, az) => W(`chrome.tabs.sendMessage(${id}, { type: 'ws-place', on: ${on}, az: ${az}, el: 0 })`);
+  const setSpatialSetting = (v) => W(`chrome.storage.sync.get('tc.settings')
+    .then((o) => chrome.storage.sync.set({ 'tc.settings': { ...o['tc.settings'], spatial: ${v} } }))`);
+  // 后台按标签 index 排序（跨窗口时再按窗口）分配，测试用同一套排序算期望值
+  const audibleIds = () => W(`chrome.tabs.query({ audible: true }).then((ts) => ts.filter((t) => t.id !== undefined)
+      .sort((a, b) => (a.index - b.index) || (a.windowId - b.windowId)).map((t) => t.id))`);
+  const brief = (s) => (s ? { on: s.on, az: s.az, n: s.panners.length } : null);
+
+  // 先把开关关掉：后台这时不会再给谁发方位，下面手动摆的位置不会被它盖掉
+  await setSpatialSetting(false);
+  await sleep(800);
+  const beforeOff = await audibleIds();
+  const offState = [];
+  for (const id of beforeOff) offState.push(brief(await spatial(id)));
+  check('设置里关掉空间音频：正在发声的标签页也回到直连（on: false）',
+    beforeOff.length >= 2 && offState.every((s) => s && s.on === false && s.n === 0), { beforeOff, offState });
+
+  // 位置那几项用一个同源 <audio> 的页面：media 页的视频跨域取音频流，进不了音频图。
+  // 这个标签页自己开：先给它的 session 打开 WebAudio 域，再看扩展建出来的音频图。
+  // 域打开之前创建的节点不会补发事件，所以要赶在导航之前打开（这样连限幅器都看得见）。
+  const { targetId: fTarget } = await c.send('Target.createTarget', { url: 'about:blank' });
+  const { sessionId: FS } = await c.send('Target.attachToTarget', { targetId: fTarget, flatten: true });
+  await c.send('Page.enable', {}, FS);
+  await c.send('WebAudio.enable', {}, FS);
+  const graphFrom = c.events.length;
+  await c.send('Page.navigate', { url: url('f.test', '/') }, FS);
+  for (let i = 0; i < 60; i++) {
+    if (await c.eval('document.readyState', FS) === 'complete') break;
+    await sleep(100);
+  }
+  const D = await openPage(c, url('d.test'));
+  const E = await openPage(c, url('e.test'));
+  await sleep(1600);
+
+  const [idF, idD, idE] = [await tabId(url('f.test', '/')), await tabId(url('d.test')), await tabId(url('e.test'))];
+  const audible = await audibleIds();
+  check('空间音频：headless 里真实播放的标签页被 Chrome 算作 audible（后面几项的判据）',
+    audible.includes(idF) && audible.includes(idD) && audible.includes(idE), { audible, idF, idD, idE });
+
+  // WebAudio 域看到的是浏览器自己认的图：节点建了没有、谁连到谁，不是页面自己报的
+  const graph = (from) => {
+    const type = new Map();
+    const edges = [];
+    for (const e of c.events.slice(from)) {
+      if (e.sessionId !== FS || typeof e.method !== 'string') continue;
+      if (e.method === 'WebAudio.audioNodeCreated') type.set(e.params.node.nodeId, e.params.node.nodeType);
+      if (e.method === 'WebAudio.nodesConnected') edges.push([e.params.sourceId, e.params.destinationId]);
+    }
+    return { type, edges };
+  };
+
+  const g0 = graph(graphFrom);
+  const limiterId = [...g0.type.keys()].find((id) => g0.type.get(id) === 'DynamicsCompressor');
+  const gainIds = new Set([...g0.type.keys()].filter((id) => g0.type.get(id) === 'Gain'));
+  const hasPanner = (g) => [...g.type.values()].includes('Panner');
+  check('音频图（浏览器视角）：媒体接进来时是 gain 直连限幅器，没有 panner',
+    Boolean(limiterId) && g0.edges.some(([s, d]) => d === limiterId && gainIds.has(s)) && !hasPanner(g0),
+    { types: [...g0.type.values()], edges: g0.edges, limiter: Boolean(limiterId) });
+
+  const idle = await spatial(idF);
+  check('空间音频：没收到方位时不建 panner（直连），媒体已经在音频图里',
+    idle?.on === false && idle.panners.length === 0 && (await loud(idF))?.media >= 1,
+    { spatial: brief(idle), media: (await loud(idF))?.media });
+
+  const markOn = c.events.length;
+  await place(idF, true, -45);
+  await sleep(400);   // setTargetAtTime 的过渡（时间常数 0.05 秒）
+  const g1 = graph(markOn);
+  const pannerId = [...g1.type.keys()].find((id) => g1.type.get(id) === 'Panner');
+  const intoPanner = g1.edges.filter(([, d]) => d === pannerId);
+  const outOfPanner = g1.edges.filter(([s]) => s === pannerId);
+  check('place(on: true)：音频图里出现 PannerNode，串在 gain 与限幅器之间（浏览器视角的连边）',
+    Boolean(pannerId) && intoPanner.some(([s]) => gainIds.has(s)) &&
+    outOfPanner.some(([, d]) => d === limiterId),
+    { panner: Boolean(pannerId), into: intoPanner, out: outOfPanner, limiter: Boolean(limiterId) });
+
+  const atLeft = await spatial(idF);
+  const l0 = atLeft?.panners[0];
+  check('place(on: true)：声像节点是 HRTF、单声道输入、无距离衰减（页面侧的参数）',
+    atLeft?.on === true && atLeft.az === -45 && atLeft.panners.length >= 1 &&
+    atLeft.panners.every((p) => p.panningModel === 'HRTF' && p.channelCount === 1 &&
+      p.channelCountMode === 'explicit' && p.rolloffFactor === 0),
+    { ...brief(atLeft), p: l0 });
+  check('方位在左前方：az=-45 时 x≈-0.707、y=0、z≈-0.707（-Z 是正前）',
+    Boolean(l0) && Math.abs(l0.x + Math.SQRT1_2) < 0.02 && Math.abs(l0.y) < 0.02 && Math.abs(l0.z + Math.SQRT1_2) < 0.02, l0);
+
+  const markMove = c.events.length;
+  await place(idF, true, 60);
+  await sleep(400);
+  const atRight = await spatial(idF);
+  const r0 = atRight?.panners[0];
+  const g2 = graph(markMove);
+  check('换到右前方：位置平滑移动到 az=60（x≈+0.866、z≈-0.5），不重建节点',
+    atRight?.az === 60 && Boolean(r0) && Math.abs(r0.x - Math.cos(Math.PI / 6)) < 0.02 &&
+    Math.abs(r0.z + 0.5) < 0.02 && !hasPanner(g2), r0);
+
+  const markOff = c.events.length;
+  await place(idF, false, 0);
+  await sleep(300);
+  const g3 = graph(markOff);
+  const off = await spatial(idF);
+  const loudOff = await loud(idF);
+  check('place(on: false)：gain 重新直连限幅器（浏览器视角里又能看到这条边，不再有连进 panner 的边）',
+    g3.edges.some(([s, d]) => d === limiterId && gainIds.has(s)) && !g3.edges.some(([, d]) => d === pannerId),
+    { edges: g3.edges });
+  check('place(on: false)：声像节点被拆掉、方位清零，媒体仍留在音频图里',
+    off?.on === false && off.az === 0 && off.panners.length === 0 &&
+    (loudOff?.media ?? 0) >= 1 && Number.isFinite(loudOff?.db),
+    { off: brief(off), media: loudOff?.media, db: loudOff?.db });
+
+  // 打开开关：后台按可听集合重新分配，方位应与方位分配函数一致
+  await setSpatialSetting(true);
+  await sleep(900);
+  const got = [];
+  for (const id of audible) got.push(brief(await spatial(id)));
+  const wantAz = shared.spatialAzimuths(audible.length);
+  check('空间音频：可听标签按 index 排序拿到方位，与方位分配函数一致',
+    got.every((g, i) => g && g.on === true && g.az === wantAz[i]),
+    { audible, wantAz, got });
+  check('两路以上同时发声时方位互不相同（分居左右，不只是都在正前）',
+    new Set(got.map((g) => g?.az)).size === got.length && got.filter((g) => g?.az !== 0).length >= 2,
+    got.map((g) => g?.az));
+
+  // 停掉一路：它回到直连，剩下的按当前可听集合重排。
+  // Chrome 把「刚才响过」也算作发声，暂停后要约 2.5 秒 audible 才回落，这里轮询等够
+  await c.eval(`document.getElementById('v').pause()`, E.sessionId);
+  let eGone = false;
+  for (let i = 0; i < 24 && !eGone; i++) {
+    await sleep(250);
+    eGone = !(await audibleIds()).includes(idE);
+  }
+  await sleep(500);   // 让后台这次重算的消息落地
+  const [atD, atE] = [await spatial(idD), await spatial(idE)];
+  check('一个标签页停止发声：它回到直连，其余标签的方位随之重算',
+    eGone && atE?.on === false && atE.panners.length === 0 && atD?.on === true,
+    { eGone, d: brief(atD), e: brief(atE) });
+
+  // popup 的开关：勾选立刻写进 storage；「保存」不能把它按默认值重新打开
+  await c.eval(`document.getElementById('spatial').click()`, P);
+  await sleep(400);
+  const [uiSpatial, storedSpatial] = [
+    await c.eval(`document.getElementById('spatial').checked`, P),
+    await W(`chrome.storage.sync.get('tc.settings').then((o) => o['tc.settings'].spatial)`),
+  ];
+  check('popup 开关：勾选状态立刻写进 tc.settings', uiSpatial === storedSpatial, { ui: uiSpatial, stored: storedSpatial });
+
+  await c.eval(`if (document.getElementById('spatial').checked) document.getElementById('spatial').click()`, P);
+  await sleep(300);
+  await c.eval(`document.getElementById('save').click()`, P);
+  await sleep(500);
+  const saved = await W(`chrome.storage.sync.get('tc.settings').then((o) => o['tc.settings'])`);
+  check('popup 的「保存」不会把空间音频开关按默认值（开）重置回去', saved.spatial === false, { spatial: saved.spatial });
+
+  await setSpatialSetting(true);
+  await sleep(300);
+
+  /* ---------- 头部追踪：注入姿态 -> AudioListener ---------- */
+  const poseMsg = (id, q, t = 0) => W(`chrome.tabs.sendMessage(${id}, { type: 'ws-pose', q: ${JSON.stringify(q)}, t: ${t} })`);
+  const head = (id) => W(`chrome.scripting.executeScript({ target: { tabId: ${id} }, world: 'MAIN',
+      func: () => (typeof window.__wsHead === 'function' ? window.__wsHead() : null) })
+    .then((fs) => fs[0]?.result ?? null)`);
+  const nearVec = (v, want, eps = 0.02) =>
+    Array.isArray(v) && v.length === 3 && v.every((x, i) => Math.abs(x - want[i]) <= eps);
+  const half = Math.SQRT1_2;
+
+  const h0 = await head(idF);
+  check('头部追踪：__wsHead 存在，有媒体的标签页里 AudioContext 已建好', Boolean(h0) && h0.hasCtx === true, h0);
+
+  await poseMsg(idF, [half, 0, half, 0], 1.25);
+  await sleep(350);
+  const hYaw = await head(idF);
+  check('头部姿态：q=绕 +Y 90° 时 listener.forward≈(-1,0,0)、up≈(0,1,0)（-Z 前、+Y 上）',
+    Boolean(hYaw) && hYaw.frames > (h0?.frames ?? 0) && nearVec(hYaw.forward, [-1, 0, 0]) && nearVec(hYaw.up, [0, 1, 0]),
+    hYaw);
+
+  const q45 = Math.PI / 4;
+  await poseMsg(idF, [Math.cos(q45 / 2), 0, Math.sin(q45 / 2), 0], 1.5);
+  await sleep(350);
+  const h45 = await head(idF);
+  check('头部姿态：换到绕 +Y 45° 后 forward≈(-0.707,0,-0.707)，位置平滑过渡',
+    Boolean(h45) && nearVec(h45.forward, [-Math.SQRT1_2, 0, -Math.SQRT1_2]) && nearVec(h45.up, [0, 1, 0]),
+    h45);
+
+  await poseMsg(idF, null, 0);
+  await sleep(350);
+  const hReset = await head(idF);
+  check('头部姿态：q:null 把 listener 复位到 forward=(0,0,-1)、up=(0,1,0)',
+    Boolean(hReset) && hReset.q === null && nearVec(hReset.forward, [0, 0, -1]) && nearVec(hReset.up, [0, 1, 0]),
+    hReset);
+
+  // 没有 AudioContext 的页面：姿态只被记住，不为它创建 context
+  await openPage(c, url('g.test', '/blank'));
+  await sleep(800);
+  const idG = await tabId(url('g.test', '/blank'));
+  const gh0 = await head(idG);
+  await poseMsg(idG, [half, 0, half, 0], 2);
+  await sleep(250);
+  const gh1 = await head(idG);
+  check('头部姿态：没有 AudioContext 的页面不建 context，只记住最近一帧',
+    Boolean(gh0) && Boolean(gh1) && gh0.hasCtx === false && gh1.hasCtx === false &&
+    gh1.frames > gh0.frames && gh1.forward === null && gh1.q !== null,
+    { before: gh0, after: gh1 });
+
+  // —— 整条链路：native host -> Native Messaging -> service worker -> content -> main-core ——
+  const htOff = await c.eval(`document.getElementById('headTracking').checked`, P);
+  const htStored = await W(`chrome.storage.sync.get('tc.settings').then((o) => parseSettings(o['tc.settings']).headTracking)`);
+  check('头部追踪默认关：popup 复选框与解析后的设置都是 false', htOff === false && htStored === false, { ui: htOff, stored: htStored });
+
+  await c.eval(`document.getElementById('headTracking').click()`, P);
+  await sleep(500);
+  const htOn = await W(`chrome.storage.sync.get('tc.settings').then((o) => parseSettings(o['tc.settings']).headTracking)`);
+  check('popup 开关：勾选头部追踪立刻写进设置（后台据此连 host）', htOn === true, { stored: htOn });
+
+  // 让 f.test 成为活动标签：页面内的采样定时器不被后台节流
+  await W(`chrome.tabs.get(${idF}).then((t) => chrome.tabs.update(t.id, { active: true }))`);
+  await sleep(1800);
+  const live0 = await head(idF);
+  await sleep(2000);
+  const live1 = await head(idF);
+  const elapsed = (live1?.lastArrival ?? 0) - (live0?.lastArrival ?? 0);
+  const fps = elapsed > 0 ? ((live1?.frames ?? 0) - (live0?.frames ?? 0)) / (elapsed / 1000) : 0;
+  check('整条链路：模拟 host 的帧经 Native Messaging 到达页面（帧率 25–60 Hz 量级）',
+    Boolean(live1) && live1.frames > (live0?.frames ?? 0) + 20 && fps >= 20 && fps <= 70,
+    { fps: Number(fps.toFixed(2)), frames: [live0?.frames, live1?.frames], q: live1?.q });
+
+  // 页面侧采样：每帧的 host 单调时间 t 与页面到达时间 performance.now()
+  const samples = await c.eval(`new Promise((resolve) => {
+      const out = [];
+      let last = null;
+      const t0 = performance.now();
+      const timer = setInterval(() => {
+        const h = window.__wsHead ? window.__wsHead() : null;
+        if (h && h.t !== null && h.lastArrival !== null && h.t !== last) {
+          last = h.t;
+          out.push({ t: h.t, at: h.lastArrival, f: h.forward, u: h.up });
+        }
+        if (performance.now() - t0 >= 1500) { clearInterval(timer); resolve(out); }
+      }, 10);
+    })`, FS);
+  const rows = Array.isArray(samples) ? samples.filter((s) => typeof s.t === 'number' && typeof s.at === 'number') : [];
+  // 到达间隔：相邻两帧在页面里的 performance.now() 差
+  const intervals = rows.slice(1).map((s, i) => s.at - rows[i].at).filter((v) => v > 0).sort((a, b) => a - b);
+  const ipick = (p) => intervals.length ? intervals[Math.min(intervals.length - 1, Math.floor(p * intervals.length))] : null;
+  const arrival = { median: ipick(0.5), p95: ipick(0.95), max: ipick(0.999) };
+  // 跨进程时钟没有共同原点：用 (到达时间 - host t) 的最小观测值当偏移估计。
+  const deltas = rows.map((s) => s.at - s.t * 1000);
+  const offset = deltas.length ? Math.min(...deltas) : 0;
+  const lat = deltas.map((d) => Math.max(0, d - offset)).sort((a, b) => a - b);
+  const pick = (p) => lat.length ? lat[Math.min(lat.length - 1, Math.floor(p * lat.length))] : null;
+  const latency = { n: lat.length, median: pick(0.5), p95: pick(0.95), max: pick(0.999) };
+  const maxDev = rows.reduce((m, s) => {
+    if (!Array.isArray(s.f)) return m;
+    return Math.max(m, Math.abs(s.f[0]) + Math.abs(s.f[1]) + Math.abs(s.f[2] + 1));
+  }, 0);
+  check('整条链路：模拟姿态确实改变了 listener 朝向（不是停留在单位姿态）', maxDev > 0.02, { maxDev });
+  check('整条链路：端到端延迟有实际样本（跨进程偏移按最小观测值估计）',
+    latency.n >= 20 && latency.median !== null && latency.median >= 0 && latency.max !== null,
+    { ...latency, intervalMs: arrival, offsetMs: Number(offset.toFixed(1)) });
+
+  await c.eval(`document.getElementById('headTracking').click()`, P);
+  await sleep(500);
+  const htBack = await head(idF);
+  const htStoredOff = await W(`chrome.storage.sync.get('tc.settings').then((o) => parseSettings(o['tc.settings']).headTracking)`);
+  check('关掉头部追踪：设置回 false，后台广播 q:null，listener 复位',
+    htStoredOff === false && Boolean(htBack) && htBack.q === null &&
+    nearVec(htBack.forward, [0, 0, -1]) && nearVec(htBack.up, [0, 1, 0]),
+    { stored: htStoredOff, head: htBack });
 }

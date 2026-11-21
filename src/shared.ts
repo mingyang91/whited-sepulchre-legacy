@@ -3,7 +3,13 @@
 
 const SETTINGS_KEY = 'tc.settings';
 const PAUSE_KEY = 'ws.pause';
-const DEFAULTS: Settings = { hosts: ['pornhub.com', 'missav.ws'], escScope: 'current', mode: 'close' };
+const DEFAULTS: Settings = {
+  hosts: ['pornhub.com', 'missav.ws'],
+  escScope: 'current',
+  mode: 'close',
+  spatial: true,
+  headTracking: false,
+};
 const HOST_RE = /^[a-z0-9-]+(\.[a-z0-9-]+)+$/i;
 
 /** 把 storage 里读出来的任意值收成合法的 Settings；缺字段用默认值补 */
@@ -16,7 +22,79 @@ const parseSettings = (raw: unknown): Settings => {
       : [...DEFAULTS.hosts],
     escScope: s.escScope === 'list' ? 'list' : 'current',
     mode: s.mode === 'collapse' ? 'collapse' : 'close',
+    // 老版本的设置里没有这一项：按默认值补上（缺省打开）
+    spatial: typeof s.spatial === 'boolean' ? s.spatial : DEFAULTS.spatial,
+    // 默认关：host 不在时扩展必须完全正常，不该因为没装原生程序就反复尝试或报错
+    headTracking: typeof s.headTracking === 'boolean' ? s.headTracking : DEFAULTS.headTracking,
   };
+};
+
+/** 空间音频只做前方水平弧线：方位角绝对值上限（度） */
+const SPATIAL_MAX_AZ = 60;
+
+const isFiniteNumber = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
+
+/**
+ * 单位四元数 [w, x, y, z] -> 设备系的两个基向量。
+ * 坐标约定：-Z 朝前、+Y 朝上。消费方不推欧拉角，直接拿 forward/up 喂给 AudioListener。
+ * 输入不是 4 个有限数时返回 null；长度不为 1 时先归一化。
+ */
+const poseBasis = (raw: unknown): PoseBasis | null => {
+  if (!Array.isArray(raw) || raw.length !== 4) return null;
+  const w = raw[0];
+  const x = raw[1];
+  const y = raw[2];
+  const z = raw[3];
+  if (!isFiniteNumber(w) || !isFiniteNumber(x) || !isFiniteNumber(y) || !isFiniteNumber(z)) return null;
+  const n = Math.hypot(w, x, y, z);
+  if (!(n > 1e-9)) return null;
+  const qw = w / n;
+  const qx = x / n;
+  const qy = y / n;
+  const qz = z / n;
+
+  // v' = v + 2w(q × v) + 2q × (q × v)
+  const rotate = (vx: number, vy: number, vz: number): [number, number, number] => {
+    const tx = 2 * (qy * vz - qz * vy);
+    const ty = 2 * (qz * vx - qx * vz);
+    const tz = 2 * (qx * vy - qy * vx);
+    return [
+      vx + qw * tx + (qy * tz - qz * ty),
+      vy + qw * ty + (qz * tx - qx * tz),
+      vz + qw * tz + (qx * ty - qy * tx),
+    ];
+  };
+
+  return {
+    q: [qw, qx, qy, qz],
+    forward: rotate(0, 0, -1),
+    up: rotate(0, 1, 0),
+  };
+};
+
+/**
+ * 同时可听的声音有几路 -> 每路的水平方位角（度，0 是正前，负值在左）。
+ * 调用方按标签 index 排序后传进来，所以同一组标签每次算出的方位一致。
+ * 人只靠双耳时间差和强度差判断左右（见 NOTES.md），相邻两路隔开 30° 以上就分得开，
+ * 所以 1 到 5 路用定好的表，6 路及以上在 [-60, 60] 上均匀铺开。
+ */
+const spatialAzimuths = (n: number): number[] => {
+  if (!Number.isFinite(n) || n < 1) return [];
+  const count = Math.floor(n);
+  const fixed: Record<number, number[]> = {
+    1: [0],
+    2: [-30, 30],
+    3: [-60, 0, 60],
+    4: [-60, -20, 20, 60],
+    5: [-60, -30, 0, 30, 60],
+  };
+  const hit: number[] | undefined = fixed[count];
+  if (hit) return [...hit];
+  const out: number[] = [];
+  for (let i = 0; i < count; i++) {
+    out.push(Number((-SPATIAL_MAX_AZ + (2 * SPATIAL_MAX_AZ * i) / (count - 1)).toFixed(1)));
+  }
+  return out;
 };
 
 /** URL -> 去掉 www. 的 hostname；拿不到就是 null */
