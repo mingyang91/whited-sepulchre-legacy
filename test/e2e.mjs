@@ -40,6 +40,92 @@ export async function e2e(c, worker, check, port) {
     })()`);
   const settle = () => sleep(250);
 
+  /* ---------- 站点补丁的注册：重复执行不报错，结果与设置一致 ---------- */
+  // 回归：重载扩展后错误列表里出现 Uncaught (in promise) Error: Duplicate script ID 'tc-patch'。
+  // 它来自两次同步交错（各自查询、各自注册）。串行链挡住了后台自己的交错，
+  // 这里绕过串行链直接并发跑单次同步：单次同步自己就要经得起重复和交错。
+  const settings0 = await W(`chrome.storage.sync.get('tc.settings').then((o) => o['tc.settings'])`);
+  const patchMatches = () => W(`chrome.scripting.getRegisteredContentScripts({ ids: ['tc-patch'] })
+    .then((r) => (r[0] ? [...(r[0].matches ?? [])].sort() : null))`);
+  // 只写设置：同步由后台的 storage.onChanged 自己排
+  const writeHosts = (hosts) => W(`chrome.storage.sync.set({ 'tc.settings': { ...${JSON.stringify(settings0)}, hosts: ${JSON.stringify(hosts)} } })`);
+  // 写设置后再排一次同步并等它跑完：返回时注册表已经反映这份设置
+  const setHosts = async (hosts) => { await writeHosts(hosts); await W(`syncPatchScript()`); };
+  const syncThrice = () => W(`Promise.allSettled([syncPatchScriptOnce(), syncPatchScriptOnce(), syncPatchScriptOnce()])
+    .then((rs) => rs.map((r) => (r.status === 'fulfilled' ? 'ok' : String(r.reason?.message ?? r.reason))))`);
+  const allOk = (rs) => rs.length === 3 && rs.every((r) => r === 'ok');
+  const same = (x, y) => JSON.stringify(x) === JSON.stringify(y);
+  const waitMatches = async (want) => {
+    let got = await patchMatches();
+    for (let i = 0; i < 40 && !same(got, want); i++) { await sleep(50); got = await patchMatches(); }
+    return got;
+  };
+  const dropPatch = () => W(`chrome.scripting.unregisterContentScripts({ ids: ['tc-patch'] }).catch(() => undefined)`);
+  // 别处抢先注册一份域名过时的条目（其余字段与后台注册的相同），不等它登记完就跑一轮同步
+  const raceStale = () => W(`(async () => {
+      const text = (p) => p.then(() => 'ok', (e) => String(e?.message ?? e));
+      const other = text(chrome.scripting.registerContentScripts([{ id: 'tc-patch', matches: ['*://*.stale.test/*'], js: ['patch.js'],
+        runAt: 'document_start', allFrames: false, world: 'MAIN', persistAcrossSessions: true }]));
+      const mine = text(syncPatchScriptOnce());
+      return { other: await other, mine: await mine };
+    })()`);
+  const P1 = ['*://*.p1.test/*'];
+  const P2 = ['*://*.p2.test/*'];
+  const matches0 = await patchMatches();
+
+  await setHosts(['p1.test']);
+  const again = await syncThrice();
+  const m1 = await patchMatches();
+  check('站点补丁：已注册时同一时刻重复同步三次，都不报 Duplicate script ID，条目与设置一致',
+    allOk(again) && same(m1, P1), { again, matches: m1 });
+
+  await dropPatch();
+  const fresh = await syncThrice();
+  const m2 = await patchMatches();
+  check('站点补丁：未注册时同一时刻重复同步三次，都成功，留下一份与设置一致的条目',
+    allOk(fresh) && same(m2, P1), { fresh, matches: m2 });
+
+  // 正在登记的条目查询看不到，注册却撞上 Duplicate：这一轮要把它更新成设置里的域名
+  await dropPatch();
+  const raced = await raceStale();
+  const m3 = await patchMatches();
+  check('站点补丁：撞上别处刚注册的过时条目时改为更新，条目与设置一致',
+    raced.other === 'ok' && raced.mine === 'ok' && same(m3, P1), { raced, matches: m3 });
+
+  // 只改设置，不手动排同步：后台自己同步，之后打开的页面按新域名注入
+  // （patch.js 把 Document.prototype.hasFocus 换成自己的函数；页面没开到目标域名时记 null）
+  await writeHosts(['p2.test']);
+  const m4 = await waitMatches(P2);
+  const patched = async (host) => {
+    const pg = await openPage(c, url(host, '/blank'));
+    const on = await c.eval(`location.hostname === ${JSON.stringify(host)}
+      ? !/native code/.test(Document.prototype.hasFocus.toString()) : null`, pg.sessionId);
+    await c.send('Target.closeTarget', { targetId: pg.targetId });
+    return on;
+  };
+  const inj = { p1: await patched('p1.test'), p2: await patched('p2.test') };
+  check('站点补丁：改设置后后台自己同步，新域名的页面被注入、旧域名不再注入',
+    same(m4, P2) && inj.p2 === true && inj.p1 === false, { matches: m4, inj });
+
+  // 清空域名：后台自己的那一轮和这里的三次并发执行
+  await writeHosts([]);
+  const emptied = await syncThrice();
+  const gone = await waitMatches(null);
+  const emptyAgain = await syncThrice();
+  check('站点补丁：域名清空后条目被注销，同时和之后的重复同步都不报错',
+    allOk(emptied) && gone === null && allOk(emptyAgain) && (await patchMatches()) === null, { emptied, gone, emptyAgain });
+
+  // 域名为空时别处正在登记一份条目：查询看不到它，这一轮也要把它注销掉
+  const racedEmpty = await raceStale();
+  const m5 = await patchMatches();
+  check('站点补丁：域名为空时撞上别处正在登记的条目，也把它注销', racedEmpty.mine === 'ok' && m5 === null, { raced: racedEmpty, matches: m5 });
+
+  // 还原设置，后面的测试从安装时的状态继续（不打印域名本身；种子里没有域名时前后都是 null）
+  await W(`chrome.storage.sync.set({ 'tc.settings': ${JSON.stringify(settings0)} }).then(() => syncPatchScript())`);
+  const back = await patchMatches();
+  check('站点补丁：还原设置后条目回到安装时的样子', same(back, matches0),
+    { before: matches0?.length ?? null, after: back?.length ?? null });
+
   /* ---------- 三连空格：全局暂停 / 恢复 ---------- */
   const A = await openPage(c, url('a.test'));
   const B = await openPage(c, url('b.test', '/media/frame'));

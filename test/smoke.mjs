@@ -8,6 +8,7 @@
 //   6) 纯逻辑：暂停/恢复状态机、域名规范化、图标优先级（test/unit.mjs，node vm）
 //   7) 端到端：三连空格全局暂停/恢复（两个标签 + 跨域 iframe）、图标三态、popup 加入/移除、
 //      首次安装种子、三连 Esc 在窗口全屏下不再退出全屏
+//   8) 站点补丁的动态注册：重复 / 并发同步不报 Duplicate script ID，条目与设置一致，改设置后按新域名注入
 // 用法：npm run smoke
 import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';

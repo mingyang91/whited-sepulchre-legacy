@@ -20,27 +20,55 @@ const seedSettings = async (): Promise<boolean> => {
   return true;
 };
 
-// 站点补丁（离焦守卫 + 网页全屏）按设置里的域名动态注册，document_start 同步注入
+// 站点补丁（离焦守卫 + 网页全屏）按设置里的域名动态注册，document_start 同步注入。
+// 一轮同步：看一眼条目在不在，在就 updateContentScripts 原地换 matches（不再先注销后注册，
+// 两次调用之间 service worker 被停掉也不会留下没有补丁的状态），不在就注册，设置里没有域名就注销。
+// 看到的可能比 Chrome 的登记表慢一拍：正在登记的条目 getRegisteredContentScripts 看不到，
+// register 却报 Duplicate script ID，update 报 not fully registered。所以失败了等一下重看，
+// 试完还不行就把最后一次的错误原样抛出。同一份设置重复执行多少次，结果都一样；
+// 不同设置之间谁后生效由 syncPatchScript 的串行链保证，不由这个函数保证。
+// updateContentScripts 不改条目的 world（Chrome for Testing 158 实测）：要改这个字段得先注销。
+const PATCH_ID = 'tc-patch';
+const PATCH_RETRY_MS = [20, 100, 500];
 const syncPatchScriptOnce = async (): Promise<void> => {
   const { hosts } = await getSettings();
-  const registered = await chrome.scripting.getRegisteredContentScripts();
-  const ids = registered.map((s) => s.id).filter((id) => id === 'tc-patch');
-  if (ids.length) await chrome.scripting.unregisterContentScripts({ ids });
-
-  const valid = hosts
+  const matches = hosts
     .map((h) => String(h).trim().replace(/^www\./, ''))
-    .filter((h) => /^[a-z0-9-]+(\.[a-z0-9-]+)+$/i.test(h));
-  if (!valid.length) return;
-
-  await chrome.scripting.registerContentScripts([{
-    id: 'tc-patch',
-    matches: valid.map((h) => `*://*.${h}/*`),
+    .filter((h) => /^[a-z0-9-]+(\.[a-z0-9-]+)+$/i.test(h))
+    .map((h) => `*://*.${h}/*`);
+  const script: chrome.scripting.RegisteredContentScript = {
+    id: PATCH_ID,
+    matches,
     js: ['patch.js'],
     runAt: 'document_start',
     allFrames: false,
     world: 'MAIN',
     persistAcrossSessions: true,
-  }]);
+  };
+
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const registered = (await chrome.scripting.getRegisteredContentScripts({ ids: [PATCH_ID] })).length > 0;
+      if (!matches.length) {
+        // 看不到也注销一次：正在登记的条目看不到，注销却能取消那次登记；
+        // 本来就没有时 Chrome 报 Nonexistent script ID，那正是要的结果
+        try {
+          await chrome.scripting.unregisterContentScripts({ ids: [PATCH_ID] });
+        } catch (err) {
+          if (registered) throw err;
+        }
+      } else if (registered) {
+        await chrome.scripting.updateContentScripts([script]);
+      } else {
+        await chrome.scripting.registerContentScripts([script]);
+      }
+      return;
+    } catch (err) {
+      const wait = PATCH_RETRY_MS[attempt];
+      if (wait === undefined) throw err;
+      await new Promise((r) => setTimeout(r, wait));
+    }
+  }
 };
 
 // 安装时种子写入会触发 onChanged，与 onInstalled 自己的调用撞在一起；串起来跑，每次都重读设置
