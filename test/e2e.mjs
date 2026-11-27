@@ -1003,13 +1003,15 @@ export async function e2e(c, worker, check, port, hosts) {
   // 只放 F 一个
   await c.eval(`document.getElementById('a').play().then(() => true)`, FS);
   const solo = await until(audibleIds, (ids) => ids.length === 1 && ids[0] === idF, 8000);
-  const uiSingle = await until(pageUi, (u) => /居中/.test(u.spatial), 4000);
+  const [wantSingle] = await expectedAz([idF]);
+  const uiSingle = await until(pageUi, (u) => u.rows.length === 1 && u.rows[0].ok, 4000);
   const [stSingle, pageSingle] = [await pageStatus(idF), brief(await spatial(idF))];
-  check('弹窗·单标签：居中卡片、不宣称多标签定位成功；页面确实直连',
-    same(solo, [idF]) && /居中/.test(uiSingle.spatial) && uiSingle.rows.length === 1 && !uiSingle.ok &&
-    uiSingle.rows[0]?.az === '居中' && Math.abs(uiSingle.rows[0].x + uiSingle.rows[0].width / 2 - 154) < 6 &&
-    stSingle?.spatial?.state === 'single' && stSingle.spatial.tabs[0]?.confirm.kind === 'ok' && pageSingle?.on === false,
-    { audible: solo, ui: uiSingle, st: stSingle?.spatial, page: pageSingle });
+  check('弹窗·单标签：也按窗口方向定位（不再居中直连），卡片位置与页面里的方位一致并确认已生效',
+    same(solo, [idF]) && typeof wantSingle === 'number' && uiSingle.spatial.includes('✓') && uiSingle.rows.length === 1 &&
+    uiSingle.rows[0]?.az === shared.azLabel(wantSingle) && uiSingle.rows[0].ok &&
+    stSingle?.spatial?.state === 'active' && stSingle.spatial.tabs[0]?.confirm.kind === 'ok' &&
+    pageSingle?.on === true && pageSingle.az === wantSingle && pageSingle.n >= 1,
+    { audible: solo, want: wantSingle, ui: uiSingle, st: stSingle?.spatial, page: pageSingle });
 
   // 再开一个同源音频的页面（标题很长）：两个都接得进音频图
   const H = await openPage(c, url('h.test', '/long'));

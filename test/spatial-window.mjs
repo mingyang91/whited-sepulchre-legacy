@@ -193,21 +193,39 @@ try {
   const p10 = await wait2({ a: 26.6, b: -26.6 });
   check('「全部自动」：手动位置全部清掉，两路都回到按窗口的方向', Object.keys(m10).length === 0 && near(p10.a, 26.6) && near(p10.b, -26.6), { m10, p10 });
 
-  // 只剩一路发声时：默认居中直连；拖动它也能手动放到一边
-  await c.eval('1', P);
+  // 只剩一路发声时：也按窗口方向定位（#294 第二轮：用户选的），窗口在正中时是正前 0°（声像节点在，不是直连）
   await W(`chrome.scripting.executeScript({ target: { tabId: ${B.tab} }, world: 'MAIN', func: () => { document.getElementById('a').pause(); return true; } })`);
   const solo = await until(audible, (ids) => ids.length === 1, 8000);
-  const p11 = await until(pair, (p) => p.a === null, 4000);
-  const one = await until(ui, (u) => u.length === 1, 4000);
+  const p11 = await until(pair, (p) => near(p.a, 26.6) && p.b === null, 4000);
+  await W(`chrome.windows.update(${A.win}, { left: 400, top: 0 }).then(() => true)`);
+  const c11 = await until(() => az(A.tab), (s) => near(s.az, 0), 4000);
+  await W(`chrome.windows.update(${A.win}, { left: 0, top: 0 }).then(() => true)`);
+  const l11 = await until(() => az(A.tab), (s) => near(s.az, -26.6), 4000);
+  const one = await until(ui, (u) => u.length === 1 && /左 26.6°/.test(u[0].title), 4000);
+  const line11 = await c.eval(`document.getElementById('spatialState').textContent`, P);
+  check('只有一路在发声：按它的窗口定位，不再居中直连（右半屏右 26.6°，挪到正中是正前 0° 且声像节点在（只看分配的方位与节点在不在：不出声时音频时钟走得慢，平滑中的坐标不作判据），挪到左半屏左 26.6°），弹窗写已生效',
+    solo.length === 1 && near(p11.a, 26.6) && p11.b === null && near(c11.az, 0) && c11.x !== null &&
+    near(l11.az, -26.6) && one.length === 1 && /自动 · 窗口在主显示器/.test(one[0].title) && /✓/.test(line11),
+    { solo, right: p11, center: c11, left: l11, card: one[0]?.title, line: line11 });
+  // 截图 C：单路发声、窗口偏在左半屏时的方位区（空间音频那一节）
+  if (shotDir) {
+    await c.eval(`(() => { const d = document.getElementById('spatialDetails'); if (d.open) d.querySelector('summary').click(); return true; })()`, P);
+    await sleep(300);
+    const box = await c.eval(`(() => { const r = document.getElementById('spatial').closest('section').getBoundingClientRect();
+      return { x: r.x, y: r.y, width: r.width, height: r.height }; })()`, P);
+    const { data } = await c.send('Page.captureScreenshot', { format: 'png', clip: { ...box, scale: 1 } }, P);
+    writeFileSync(`${shotDir}/popup-single-window.png`, Buffer.from(data, 'base64'));
+    console.log(`截图：${shotDir}/popup-single-window.png`);
+  }
   const xs = one[0].x + one[0].w / 2;
   const ys = one[0].y + one[0].h / 2;
   await c.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: xs, y: ys, button: 'left', buttons: 1, clickCount: 1 }, P);
-  for (let k = 1; k <= 6; k++) await c.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: xs - k * 10, y: ys, button: 'left', buttons: 1 }, P);
-  await c.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: xs - 60, y: ys, button: 'left', buttons: 0, clickCount: 1 }, P);
+  for (let k = 1; k <= 6; k++) await c.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: xs + k * 10, y: ys, button: 'left', buttons: 1 }, P);
+  await c.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: xs + 60, y: ys, button: 'left', buttons: 0, clickCount: 1 }, P);
   const m12 = await until(manualNow, (m) => m[A.tab] !== undefined, 3000);
-  const p12 = await until(pair, (p) => p.a !== null, 4000);
-  check('只有一路在发声：默认居中直连；把它的卡片拖到左边就定位到那里', solo.length === 1 && p11.a === null &&
-    m12[A.tab] < 0 && near(p12.a, m12[A.tab]), { solo, before: p11, m12, after: p12 });
+  const p12 = await until(pair, (p) => near(p.a, m12[A.tab]), 4000);
+  check('只有一路在发声：把它的卡片往右拖，手动位置覆盖窗口方向（从左 26.6° 到右边），页面跟过去',
+    m12[A.tab] > 0 && near(p12.a, m12[A.tab]), { m12, after: p12 });
   const file2 = await shot('popup-drag-single.png');
   if (shotDir) console.log(`截图：${file1} ${file2}`);
 

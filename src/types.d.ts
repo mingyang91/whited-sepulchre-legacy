@@ -241,8 +241,8 @@ interface SpatialObservation {
 type SpatialMode =
   | 'off'       // 设置里关着
   | 'silent'    // 开着，没有标签在发声
-  | 'single'    // 开着，只有 1 个标签在发声、也没有手动位置：保持居中，不定位
-  | 'active';   // 开着，2 个以上在发声（或唯一那个被手动放了位置）：各自分配了方位
+  | 'single'    // 开着、有声音，但后台一路也没有定位（spatialPlan 开着时总会定位，留作兜底）：照直连核对
+  | 'active';   // 开着、有声音：每一路（单路也是）按窗口方向或手动位置分配了方位
 
 /** 一个发声标签的状态 */
 interface SpatialTabStatus {

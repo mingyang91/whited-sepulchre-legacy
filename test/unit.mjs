@@ -318,8 +318,10 @@ export const runUnit = async (check) => {
       same(azOf(man), [26.6, 45]) && man[1].manual === 45 && man[1].raw === -26.6 && man[0].manual === null &&
       same(azOf(manBoth), [-50, -50]), { man, manBoth });
     const solo = [{ id: 1, windowId: 20, index: 0 }];
-    check('只有一路在发声：没有手动位置时直连（即使窗口偏在一边），被手动放过就定位到那里',
-      plan(solo, wins)[0].az === null && plan(solo, wins)[0].raw === -26.6 && plan(solo, wins, { manual: { 1: 30 } })[0].az === 30);
+    check('只有一路在发声：也按窗口方向定位（左半屏 -26.6°，窗口在参照显示器正中时 0°，不是直连），被手动放过就用手动的',
+      plan(solo, wins)[0].az === -26.6 && plan(solo, wins)[0].raw === -26.6 &&
+      plan(solo, { 20: centered })[0].az === 0 && plan(solo, wins, { manual: { 1: 30 } })[0].az === 30 &&
+      plan(solo, {}, { displays: [] })[0].az === 0, { left: plan(solo, wins), centered: plan(solo, { 20: centered }) });
     const offPlan = plan(two, wins, { enabled: false, manual: { 1: 30 } });
     check('开关关着：全部直连，手动位置也不生效', offPlan.every((p) => p.az === null && p.manual === null), offPlan);
     check('手动位置的存储值：只认非负整数标签 id 与有限数，方位夹回 [-60, 60]',

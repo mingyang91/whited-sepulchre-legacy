@@ -501,7 +501,7 @@ const syncSpatial = (): Promise<void> => {
 // 页面里的音频图却是全新的，必须每次都按当前的可听集合算一条发回去。
 const handleSpatialHello = async (tabId: number): Promise<SpatialReply> => {
   const { plan } = await planNow();
-  // 设置里关掉、没在发声、或只有这一路在发声且没有手动位置时一律 on: false：这个标签回到直连
+  // 设置里关掉、或这个标签没在发声时 on: false：回到直连。在发声的（单路也是）按窗口方向或手动位置定位
   const mine = plan.find((p) => p.id === tabId)?.az ?? null;
   const on = mine !== null;
   const az = mine ?? 0;
