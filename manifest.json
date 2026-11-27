@@ -4,7 +4,7 @@
   "version": "2.7",
   "description": "三连 Esc 折叠当前域名标签组并暂停播放；三连空格全局暂停 / 恢复媒体；站点补丁（离焦守卫 + 网页全屏）与响度均衡",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAw2cfg3w7Shxh5SoujoJ4fII92yRzFV52OBE0Zd5uoaorJPDokhm7vzEOE0FGm952VQnQXu36akdNhy0kOxHCBPXYN+Sqc0MEY3heTAgTUBfhtsw7r5ow/tVgkMUKd0DapxzMdKlFqgEgdxhD9KFyY/aVIlNt8MFU6tT3n8FIQHfV0x+0k56bW+flC0MJAfCRmwq/UCSFjDl3qIib9DYFo4f2dmswVNwJ3g7nZlMxBADxGFAMajztiejqh2JAQmYPmUcz+O+Ut7Dx/I1iowrIX4vjSOZ3YULDAdrGb8GS39xwrHU+/Y8JD/wNEhF4O81j5d75KJr2cLRM2XWP1LHoNQIDAQAB",
-  "permissions": ["tabs", "tabGroups", "scripting", "storage", "nativeMessaging"],
+  "permissions": ["tabs", "tabGroups", "scripting", "storage", "nativeMessaging", "system.display"],
   "host_permissions": ["<all_urls>"],
   "background": { "service_worker": "background.js" },
   "icons": {

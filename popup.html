@@ -32,6 +32,14 @@
   #spatialTabs li{min-width:0;margin:0 2px}
   .soundCard{box-sizing:border-box;width:100%;height:38px;margin:0;padding:3px 5px;background:#232323;border:1px solid #444;border-radius:5px;display:flex;align-items:center;gap:4px;text-align:left}
   .soundCard.current{border-color:#8ab4f8;box-shadow:inset 0 -2px #8ab4f8}
+  .soundCard{cursor:grab;touch-action:none;user-select:none}
+  .soundCard.manual{border-style:dashed;border-color:#c9a24a}
+  .soundCard.current.manual{border-color:#8ab4f8}
+  .soundCard.dragging{cursor:grabbing;background:#2e2e2e;border-color:#fb3}
+  #spatialRefRow{margin-top:6px;color:#aaa}
+  #spatialRefRow select{flex:1;min-width:0;background:#0e0e0e;color:#ddd;border:1px solid #333;border-radius:4px;font:inherit}
+  #spatialRefRow button,#spatialDiag button{margin-top:0;width:auto;flex:none;padding:2px 6px}
+  #spatialDiag button{margin-top:3px}
   .soundCard:focus-visible,summary:focus-visible{outline:2px solid #8ab4f8;outline-offset:1px}
   .tabMark{flex:none;font-size:14px}
   .tabTitle{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#ddd}
@@ -54,13 +62,19 @@
   <div id="spatialState" class="note" role="status">读取中…</div>
   <div id="spatialField" hidden>
     <div class="fieldAxis" aria-hidden="true"><span>左</span><span>前</span><span>右</span></div>
-    <ul id="spatialTabs" aria-label="发声标签的分配方位"></ul>
+    <ul id="spatialTabs" aria-label="发声标签的分配方位（左右拖动卡片手动放置）"></ul>
+  </div>
+  <div id="spatialRefRow" class="row" hidden>
+    <label for="spatialRef" style="margin:0">正前方</label>
+    <select id="spatialRef"></select>
+    <button id="spatialAuto" class="ghost" hidden>全部自动</button>
   </div>
   <details id="spatialDetails">
     <summary id="spatialSummary">详情</summary>
     <div class="diagnostics">
-      <p>两个以上发声标签按方位分开；单标签居中。关闭后恢复普通立体声。</p>
-      <p>✓ 已确认 · ? 未确认 · ! 异常 · 蓝框为当前标签</p>
+      <p>声音放在标签所在窗口相对「正前方」那块显示器的方向上；同一方向的几路自动拉开。单标签居中。关闭后恢复普通立体声。</p>
+      <p>左右拖动卡片可手动放置这个标签的声音，之后窗口移动不再影响它；双击卡片或按 Delete 复位到自动。手动位置在标签关闭或浏览器重启后清除。</p>
+      <p>✓ 已确认 · ? 未确认 · ! 异常 · 蓝框为当前标签 · 虚线框为手动位置</p>
       <p id="spatialReason" hidden></p>
       <ul id="spatialDiag" aria-label="各标签诊断"></ul>
     </div>

@@ -6,7 +6,8 @@
   "scripts": {
     "check": "tsc -p tsconfig.json && node scripts/no-any.mjs",
     "build": "node scripts/build.mjs",
-    "smoke": "node test/smoke.mjs"
+    "smoke": "node test/smoke.mjs",
+    "window-e2e": "node test/spatial-window.mjs"
   },
   "devDependencies": {
     "@types/chrome": "^0.1.1",

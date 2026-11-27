@@ -428,25 +428,79 @@ const audibleTabs = async () => {
         .filter((t) => t.id !== undefined && !t.discarded)
         .sort((a, b) => (a.index - b.index) || (a.windowId - b.windowId));
 };
-// 要不要真的插 panner：只有两路以上同时在发声才值得。只发声一路时它本来就在正前，
-// 过一遍 HRTF 只会把立体声磨成单声道、还改音色，什么也没换来，不如让它直连。
-const spatialise = (settings, audibleCount) => settings.spatial && audibleCount >= 2;
-// 按当前的可听集合重算方位，只给方位变了的标签发一条 ws-place。
+// 显示器布局：chrome.system.display（需要 system.display 权限，安装时没有警告）。
+// 读不到（权限被拿掉、平台不支持）时是空数组，spatialPlan 把所有窗口当作在正前，退回按标签顺序拉开。
+const readDisplays = async () => {
+    try {
+        const info = await chrome.system.display.getInfo();
+        return info.filter((d) => d.isEnabled !== false && d.mirroringSourceId === '').map((d) => ({
+            id: d.id, name: d.name, isPrimary: d.isPrimary,
+            bounds: { left: d.bounds.left, top: d.bounds.top, width: d.bounds.width, height: d.bounds.height },
+        }));
+    }
+    catch {
+        return [];
+    }
+};
+// 每个窗口在桌面上的位置（DIP，与显示器 bounds 同一坐标系）。最小化的窗口 left/top 不可靠，不带：它里面的标签当作在正前
+const readWindows = async () => {
+    const out = {};
+    for (const w of await chrome.windows.getAll()) {
+        if (w.id === undefined || w.state === 'minimized')
+            continue;
+        if (w.left === undefined || w.top === undefined || w.width === undefined || w.height === undefined)
+            continue;
+        out[w.id] = { left: w.left, top: w.top, width: w.width, height: w.height };
+    }
+    return out;
+};
+const readManual = async () => {
+    try {
+        const o = await chrome.storage.session.get(MANUAL_KEY);
+        return parseManual(o[MANUAL_KEY]);
+    }
+    catch {
+        return {};
+    }
+};
+const forgetManual = async (tabId) => {
+    const manual = await readManual();
+    if (!(tabId in manual))
+        return;
+    delete manual[tabId];
+    try {
+        await chrome.storage.session.set({ [MANUAL_KEY]: manual });
+    }
+    catch { /* 会话存储不可用 */ }
+};
+const planNow = async () => {
+    const [settings, audible, windows, displays, manual] = await Promise.all([getSettings(), audibleTabs(), readWindows(), readDisplays(), readManual()]);
+    const plan = spatialPlan({
+        enabled: settings.spatial,
+        tabs: audible.flatMap((t) => (t.id === undefined ? [] : [{ id: t.id, windowId: t.windowId, index: t.index }])),
+        windows, displays, refId: settings.spatialRef, manual,
+    });
+    return { settings, audible, plan };
+};
+// 按当前的可听集合、窗口位置和手动位置重算方位，只给方位变了的标签发一条 ws-place。
 // 多次调用排成一条链：后一次一定在前一次记好 lastPlaced 之后才读快照，旧快照不会晚于新快照发出。
 // 链上不等发送结果：发往被冻结标签的消息可能几分钟都不回，等它会把后面的重算一起卡住。
+// 事件常常挨着来（换窗口 = 失焦 + 得焦，显示器重排 = 多个窗口一起挪）：链上已经排着一次还没开始的重算时不再加，
+// 那一次开始时读到的就是最新位置。onBoundsChanged 只在松手后来一次（Chromium 源码，见 #294 调研），拖动途中声音不跟着走
 let spatialChain = Promise.resolve();
+let spatialQueued = false;
 const syncSpatialNow = async () => {
-    const [settings, audible, all] = await Promise.all([getSettings(), audibleTabs(), chrome.tabs.query({})]);
-    const on = spatialise(settings, audible.length);
-    const azimuths = on ? spatialAzimuths(audible.length) : [];
+    spatialQueued = false;
+    const [{ plan }, all] = await Promise.all([planNow(), chrome.tabs.query({})]);
     const want = new Map();
-    audible.forEach((t, i) => { if (t.id !== undefined)
-        want.set(t.id, azimuths[i] ?? 0); });
+    for (const p of plan)
+        if (p.az !== null)
+            want.set(p.id, p.az);
     for (const t of all) {
         const id = t.id;
         if (id === undefined || t.discarded)
             continue;
-        const target = on ? want.get(id) : undefined;
+        const target = want.get(id);
         const prev = lastPlaced.get(id);
         if (target === undefined ? prev === PLACE_OFF : prev === target)
             continue; // 没变化
@@ -455,17 +509,20 @@ const syncSpatialNow = async () => {
     }
 };
 const syncSpatial = () => {
-    spatialChain = spatialChain.then(syncSpatialNow, syncSpatialNow).catch(() => undefined);
+    if (spatialQueued)
+        return spatialChain;
+    spatialQueued = true;
+    spatialChain = spatialChain.then(syncSpatialNow, syncSpatialNow).catch(() => { spatialQueued = false; });
     return spatialChain;
 };
 // content script 启动时来问自己的方位。不走 lastPlaced：标签刷新前后 id 不变，
 // 页面里的音频图却是全新的，必须每次都按当前的可听集合算一条发回去。
 const handleSpatialHello = async (tabId) => {
-    const [settings, audible] = await Promise.all([getSettings(), audibleTabs()]);
-    const at = audible.findIndex((t) => t.id === tabId);
-    // 设置里关掉、或只有这一路在发声时一律 on: false：这个标签回到直连
-    const on = spatialise(settings, audible.length) && at >= 0;
-    const az = on ? spatialAzimuths(audible.length)[at] ?? 0 : 0;
+    const { plan } = await planNow();
+    // 设置里关掉、没在发声、或只有这一路在发声且没有手动位置时一律 on: false：这个标签回到直连
+    const mine = plan.find((p) => p.id === tabId)?.az ?? null;
+    const on = mine !== null;
+    const az = mine ?? 0;
     lastPlaced.set(tabId, on ? az : PLACE_OFF);
     await sendPlace(tabId, on, az);
     // 新标签页顺手拿一帧最新的头部姿态，不用等下一帧原生数据
@@ -788,9 +845,8 @@ const probePage = (tabId) => {
 const collectPageStatus = async (activeTab) => {
     // 头部追踪的状态在读页面之前取一次：它决定要不要读当前标签
     const head = headStatusNow();
-    const [settings, audible, current] = await Promise.all([
-        getSettings(),
-        audibleTabs(),
+    const [{ settings, audible, plan }, current] = await Promise.all([
+        planNow(),
         activeTab === null ? Promise.resolve(null) : chrome.tabs.get(activeTab).catch(() => null),
     ]);
     const ids = new Set();
@@ -819,7 +875,10 @@ const collectPageStatus = async (activeTab) => {
     return {
         spatial: spatialStatusOf({
             enabled: settings.spatial,
-            tabs: audible.map((t) => ({ title: tabTitleOf(t.title, t.url), current: t.id === activeTab, ...seen(t), ...sent(t.id) })),
+            tabs: audible.flatMap((t) => {
+                const p = plan.find((x) => x.id === t.id);
+                return p ? [{ plan: p, title: tabTitleOf(t.title, t.url), current: t.id === activeTab, ...seen(t), ...sent(t.id) }] : [];
+            }),
         }),
         head: headPageOf({ head: headAfter.state === 'streaming' && headAfter.hz ? head : headAfter, tab: current ? seen(current) : null }),
     };
@@ -1041,6 +1100,9 @@ chrome.storage.onChanged.addListener((changes, area) => {
     }
     if (area === 'session' && PAUSE_KEY in changes)
         scheduleIcons();
+    // 弹窗里拖动或复位了某个标签的声音位置
+    if (area === 'session' && MANUAL_KEY in changes)
+        void syncSpatial();
 });
 chrome.tabs.onCreated.addListener(() => { void refreshPoseTabs(); });
 chrome.tabs.onActivated.addListener(scheduleIcons);
@@ -1052,12 +1114,24 @@ chrome.tabs.onUpdated.addListener((_id, info) => {
     if (info.audible !== undefined)
         void syncSpatial();
 });
-// 关掉的标签要腾出它的位置，也让剩下的标签重排一次
+// 关掉的标签要腾出它的位置，也让剩下的标签重排一次；它的手动位置一起丢掉（标签 id 不会再用到）
 chrome.tabs.onRemoved.addListener((tabId) => {
     lastPlaced.delete(tabId);
     void refreshPoseTabs();
     void syncSpatial();
+    void forgetManual(tabId);
 });
+// 声音的方向跟着窗口走：窗口移动或改大小、标签被拖进别的窗口（或拖出来成为新窗口）、窗口开关、显示器插拔或重新排列
+chrome.windows.onBoundsChanged.addListener(() => { void syncSpatial(); });
+chrome.windows.onCreated.addListener(() => { void syncSpatial(); });
+chrome.windows.onRemoved.addListener(() => { void syncSpatial(); });
+chrome.tabs.onAttached.addListener(() => { void syncSpatial(); });
+try {
+    chrome.system.display.onDisplayChanged.addListener(() => { void syncSpatial(); });
+}
+catch { /* 没有 system.display 权限 */ }
 chrome.windows.onFocusChanged.addListener(scheduleIcons);
+// 最小化的窗口还原时不一定有 onBoundsChanged，它会得到焦点：顺手重算一次（位置没变时不发消息）
+chrome.windows.onFocusChanged.addListener(() => { void syncSpatial(); });
 // service worker 每次被唤醒都对一遍图标（重启后 tab 级图标可能已丢）
 scheduleIcons();

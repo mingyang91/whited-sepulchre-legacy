@@ -9,6 +9,7 @@ const DEFAULTS = {
     mode: 'close',
     spatial: true,
     headTracking: false,
+    spatialRef: '',
 };
 const HOST_RE = /^[a-z0-9-]+(\.[a-z0-9-]+)+$/i;
 /** 把 storage 里读出来的任意值收成合法的 Settings；缺字段用默认值补 */
@@ -26,6 +27,8 @@ const parseSettings = (raw) => {
         spatial: typeof s.spatial === 'boolean' ? s.spatial : DEFAULTS.spatial,
         // 默认关：host 不在时扩展必须完全正常，不该因为没装原生程序就反复尝试或报错
         headTracking: typeof s.headTracking === 'boolean' ? s.headTracking : DEFAULTS.headTracking,
+        // 显示器 id 是 Chrome 给的字符串；老版本没有这一项，空串就是主显示器
+        spatialRef: typeof s.spatialRef === 'string' ? s.spatialRef.slice(0, 64) : DEFAULTS.spatialRef,
     };
 };
 /** 空间音频只做前方水平弧线：方位角绝对值上限（度） */
@@ -170,6 +173,128 @@ const spatialAzimuths = (n) => {
     }
     return out;
 };
+/* ---------- 按窗口位置定位：窗口在哪、听者以哪块屏幕为正前 ----------
+   chrome.windows 的 left/top/width/height 与 chrome.system.display 的 bounds 是同一套桌面坐标（DIP，
+   原点在主显示器左上角，右边和下边为正）。一个标签的声音放在它所在窗口的中心相对参照显示器中心的方向上：
+   假设人坐在参照显示器正前方、距离等于它宽度的一半（SPATIAL_VIEW），横向偏移 dx 对应方位 atan(dx / 距离)。
+   参照显示器的左右边缘因此在 ±45°，并排的两半屏窗口约在 ±27°，旁边那块显示器的中心落在 60° 附近。
+   这个距离是夸大了的（真实坐姿约等于屏宽），因为 HRTF 对小角度分得不清，宁可把左右拉开一些。 */
+/** 假设的观看距离 = 参照显示器宽度 × 这个系数 */
+const SPATIAL_VIEW = 0.5;
+/** 自动定位时相邻两路至少隔开这么多度（NOTES.md：隔开 30° 以上才分得开） */
+const SPATIAL_MIN_SEP = 30;
+/** 手动位置的 chrome.storage.session 键：{ [标签 id]: 方位 }。随浏览器关闭清空，标签 id 也只在这一次会话里有效 */
+const MANUAL_KEY = 'ws.spatialManual';
+const clampAz = (az) => Math.max(-SPATIAL_MAX_AZ, Math.min(SPATIAL_MAX_AZ, az));
+const round1 = (v) => Math.round(v * 10) / 10 + 0; // + 0 把 -0 变成 0
+/** storage.session 里读出来的手动位置 -> { 标签 id: 方位 }；不合法的条目丢掉，方位夹回 [-60, 60] */
+const parseManual = (raw) => {
+    const out = {};
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw))
+        return out;
+    for (const [k, v] of Object.entries(raw)) {
+        const id = Number(k);
+        if (Number.isInteger(id) && id >= 0 && isFiniteNumber(v))
+            out[id] = round1(clampAz(v));
+    }
+    return out;
+};
+/** 参照显示器：用户选的那块；没选、或那块已经拔掉时用主显示器；再没有就第一块 */
+const refDisplayOf = (displays, refId) => (refId ? displays.find((d) => d.id === refId) : undefined) ??
+    displays.find((d) => d.isPrimary) ?? displays[0] ?? null;
+/** 显示器给人看的名字：有名字用名字，没有时写主显示器 / 显示器 N（按 getInfo 的顺序） */
+const displayLabel = (displays, d) => d.name.trim() || (d.isPrimary ? '主显示器' : `显示器 ${displays.indexOf(d) + 1}`);
+/** 一个点落在哪块显示器上；都不在（窗口被拖到屏幕外一半）时取中心最近的那块 */
+const displayAt = (displays, x, y) => {
+    const inside = displays.find((d) => x >= d.bounds.left && x < d.bounds.left + d.bounds.width &&
+        y >= d.bounds.top && y < d.bounds.top + d.bounds.height);
+    if (inside)
+        return inside;
+    let best = null;
+    let bestD = Infinity;
+    for (const d of displays) {
+        const dd = Math.hypot(x - (d.bounds.left + d.bounds.width / 2), y - (d.bounds.top + d.bounds.height / 2));
+        if (dd < bestD) {
+            bestD = dd;
+            best = d;
+        }
+    }
+    return best;
+};
+/** 窗口 -> 它的中心相对参照显示器中心的水平方向（度，未夹到 ±60）；参照显示器或窗口不知道时为 null */
+const windowAzimuth = (win, ref) => {
+    if (!win || !ref || !(ref.bounds.width > 0))
+        return null;
+    const dx = (win.left + win.width / 2) - (ref.bounds.left + ref.bounds.width / 2);
+    return round1(Math.atan2(dx, ref.bounds.width * SPATIAL_VIEW) * 180 / Math.PI);
+};
+/**
+ * 按从左到右排好的期望方位，把挨得太近的拉开到至少 sep 度，整体留在 [-60, 60] 里。
+ * 挤在一起的几路合成一簇，簇的中心取它们期望方位的平均（再推回边界以内），簇里按原来的顺序等距排开；
+ * 拉开之后又碰上邻簇就再合并，直到没有重叠。放不下（路数太多）时在 [-60, 60] 上均匀铺开。
+ */
+const spreadAzimuths = (want, sep = SPATIAL_MIN_SEP) => {
+    const n = want.length;
+    if (n === 0)
+        return [];
+    const span = 2 * SPATIAL_MAX_AZ;
+    if ((n - 1) * sep > span) {
+        return want.map((_, i) => round1(-SPATIAL_MAX_AZ + (span * i) / (n - 1)));
+    }
+    const place = (sum, count) => {
+        const half = (sep * (count - 1)) / 2;
+        const center = Math.max(-SPATIAL_MAX_AZ + half, Math.min(SPATIAL_MAX_AZ - half, sum / count));
+        return { sum, count, start: center - half };
+    };
+    let clusters = want.map((w) => place(clampAz(w), 1));
+    for (let merged = true; merged;) {
+        merged = false;
+        const next = [];
+        for (const c of clusters) {
+            const prev = next[next.length - 1];
+            if (prev && prev.start + sep * (prev.count - 1) + sep > c.start + 1e-9) {
+                next[next.length - 1] = place(prev.sum + c.sum, prev.count + c.count);
+                merged = true;
+            }
+            else
+                next.push(c);
+        }
+        clusters = next;
+    }
+    return clusters.flatMap((c) => Array.from({ length: c.count }, (_, i) => round1(c.start + sep * i)));
+};
+/**
+ * 发声标签、窗口位置、显示器布局、手动位置 -> 每个发声标签此刻该放在哪（按输入的顺序返回）。
+ * - 开关关着：全部直连。
+ * - 只有一路在发声、也没有被手动放过：保持直连（HRTF 会把立体声磨成单声道，一路时什么也换不来）。
+ * - 其余情况每一路都定位：手动放过的就用手动的方位；其余按窗口的方向，挤在一起的拉开到 30° 以上。
+ *   同一个窗口里的几路方向相同，按标签在标签栏里的顺序从左到右排开。窗口位置不知道的当作正前。
+ */
+const spatialPlan = (o) => {
+    const ref = refDisplayOf(o.displays, o.refId);
+    const base = o.tabs.map((t) => {
+        const win = o.windows[t.windowId];
+        const raw = windowAzimuth(win, ref);
+        const at = win ? displayAt(o.displays, win.left + win.width / 2, win.top + win.height / 2) : null;
+        const manual = o.manual[t.id];
+        return {
+            id: t.id,
+            raw,
+            manual: o.enabled && manual !== undefined ? round1(clampAz(manual)) : null,
+            screen: at ? displayLabel(o.displays, at) : null,
+        };
+    });
+    const on = o.enabled && (base.length >= 2 || base.some((b) => b.manual !== null));
+    if (!on)
+        return base.map((b) => ({ ...b, az: null }));
+    // 自动的那几路按期望方位从左到右排（同方向时保持输入顺序：标签栏顺序，再按窗口），拉开后再放回原位
+    const auto = base.map((b, i) => ({ i, want: b.raw ?? 0 })).filter((x) => base[x.i]?.manual === null)
+        .sort((a, b) => (a.want - b.want) || (a.i - b.i));
+    const spread = spreadAzimuths(auto.map((a) => a.want));
+    const az = new Map();
+    auto.forEach((a, k) => az.set(a.i, spread[k] ?? 0));
+    return base.map((b, i) => ({ ...b, az: b.manual ?? az.get(i) ?? 0 }));
+};
 /* ---------- 弹窗里的工作状态：页面报告的校验、判定和文字 ----------
    「后台给标签发过方位」不等于「页面里的声音真的被放到了那里」，所以每个结论都要页面一侧的报告来确认。
    这里只有纯函数：输入是观察到的事实，输出是状态和给人看的一句话。 */
@@ -246,18 +371,21 @@ const spatialConfirmOf = (az, report) => {
     return { kind: 'ok' };
 };
 /**
- * 观察到的事实 -> 空间音频的工作状态。tabs 是按分配顺序排好的发声标签（后台用同一份顺序分配方位）。
- * 两个以上同时发声才定位；只有一个时它保持直连，开关关着时全部直连。
- * 定位时每个标签对照的是后台最近一次实际发给它的方位（sent）：标签被拖动换了位置时，后台不重新分配，
- * 页面停在原来分到的方位上是对的。后台没有记录时（service worker 刚被回收）按当前顺序算，也就是下一次分配会发的值。
+ * 观察到的事实 -> 空间音频的工作状态。每个标签带着后台此刻算出的位置（plan，spatialPlan 的结果）。
+ * 有任何一路被定位就是 active（两路以上，或唯一那一路被手动放过）；一路且没有手动位置时它保持直连，开关关着时全部直连。
+ * 定位时每个标签对照的是后台最近一次实际发给它的方位（sent）：标签被拖动换了顺序时，后台不重新分配，
+ * 页面停在原来分到的方位上是对的。后台没有记录时（service worker 刚被回收）用 plan，也就是下一次分配会发的值。
  */
 const spatialStatusOf = (o) => {
     const count = o.tabs.length;
-    const state = !o.enabled ? 'off' : count === 0 ? 'silent' : count === 1 ? 'single' : 'active';
-    const azimuths = state === 'active' ? spatialAzimuths(count) : [];
-    const tabs = o.tabs.map((t, i) => {
-        const az = state !== 'active' ? null : t.sent !== undefined ? t.sent : azimuths[i] ?? 0;
-        return { title: t.title, current: t.current, web: t.web, az, confirm: spatialConfirmOf(az, t.report) };
+    const placed = o.tabs.some((t) => t.plan.az !== null);
+    const state = !o.enabled ? 'off' : count === 0 ? 'silent' : placed ? 'active' : 'single';
+    const tabs = o.tabs.map((t) => {
+        const az = state !== 'active' ? null : t.sent !== undefined ? t.sent : t.plan.az;
+        return {
+            id: t.plan.id, manual: t.plan.manual, raw: t.plan.raw, screen: t.plan.screen,
+            title: t.title, current: t.current, web: t.web, az, confirm: spatialConfirmOf(az, t.report),
+        };
     });
     return { state, count, confirmed: tabs.filter((t) => t.confirm.kind === 'ok').length, tabs };
 };

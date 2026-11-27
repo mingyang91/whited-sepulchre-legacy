@@ -9,6 +9,8 @@ interface Settings {
   spatial: boolean;
   /** 头部追踪（Native Messaging 送进 AirPods 姿态）；默认关，host 不在时扩展照常工作 */
   headTracking: boolean;
+  /** 空间音频的参照显示器（chrome.system.display 的 id）：它的中心算正前方；空串表示主显示器 */
+  spatialRef: string;
 }
 
 /** 一帧头部姿态：q 为单位四元数 [w, x, y, z]（设备系 -Z 前、+Y 上），t 是 host 单调时钟秒数 */
@@ -165,8 +167,61 @@ interface PageSeen {
   report: PageReport | null;
 }
 
+/** 屏幕上的一个矩形：DIP，与 chrome.windows 的 left/top、chrome.system.display 的 bounds 同一坐标系（原点在主显示器左上角） */
+interface ScreenRect {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+/** 一块显示器（chrome.system.display.getInfo 里用得上的几项） */
+interface DisplayLite {
+  id: string;
+  name: string;
+  isPrimary: boolean;
+  bounds: ScreenRect;
+}
+
+/** spatialPlan 的输入里的一个发声标签 */
+interface SpatialPlanTab {
+  id: number;
+  windowId: number;
+  index: number;
+}
+
+/** spatialPlan 的输入：开关、发声标签、它们所在窗口的位置、显示器布局、参照显示器和手动位置 */
+interface SpatialPlanInput {
+  enabled: boolean;
+  /** 正在发声的标签，按后台的顺序（标签 index，再按窗口） */
+  tabs: SpatialPlanTab[];
+  /** 窗口 id -> 窗口在屏幕上的位置；查不到的窗口不带 */
+  windows: Record<number, ScreenRect>;
+  /** 显示器布局；扩展读不到时为空数组 */
+  displays: DisplayLite[];
+  /** 用户选的参照显示器 id；空串表示主显示器 */
+  refId: string;
+  /** 标签 id -> 用户拖出来的方位（度） */
+  manual: Record<number, number>;
+}
+
+/** spatialPlan 给一个发声标签算出的位置 */
+interface SpatialPlace {
+  id: number;
+  /** 要发给页面的方位（度）；不定位（直连）时为 null */
+  az: number | null;
+  /** 它所在窗口相对参照显示器中心的方向（度，未拉开、未被手动覆盖）；窗口位置不知道时为 null */
+  raw: number | null;
+  /** 用户拖出来的方位；没有手动设定、或开关关着时为 null */
+  manual: number | null;
+  /** 窗口中心落在哪块显示器上（给人看的名字）；不知道时为 null */
+  screen: string | null;
+}
+
 /** spatialStatusOf 的输入里的一个发声标签 */
 interface SpatialTabObservation extends PageSeen {
+  /** 后台按当前窗口位置与手动设定算出的位置（spatialPlan 的结果） */
+  plan: SpatialPlace;
   title: string;
   /** 是不是弹窗所在窗口的当前标签 */
   current: boolean;
@@ -186,11 +241,19 @@ interface SpatialObservation {
 type SpatialMode =
   | 'off'       // 设置里关着
   | 'silent'    // 开着，没有标签在发声
-  | 'single'    // 开着，只有 1 个标签在发声：保持居中，不定位
-  | 'active';   // 开着，2 个以上在发声：各自分配了方位
+  | 'single'    // 开着，只有 1 个标签在发声、也没有手动位置：保持居中，不定位
+  | 'active';   // 开着，2 个以上在发声（或唯一那个被手动放了位置）：各自分配了方位
 
 /** 一个发声标签的状态 */
 interface SpatialTabStatus {
+  /** 标签 id：弹窗拖动、复位时用它写手动位置 */
+  id: number;
+  /** 用户拖出来的方位；自动定位时为 null */
+  manual: number | null;
+  /** 窗口相对参照中心的方向；不知道时为 null */
+  raw: number | null;
+  /** 窗口所在的显示器；不知道时为 null */
+  screen: string | null;
   title: string;
   current: boolean;
   web: boolean;

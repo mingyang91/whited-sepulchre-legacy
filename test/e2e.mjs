@@ -318,6 +318,21 @@ export async function e2e(c, worker, check, port, hosts) {
   const audibleIds = () => W(`chrome.tabs.query({ audible: true }).then((ts) => ts.filter((t) => t.id !== undefined)
       .sort((a, b) => (a.index - b.index) || (a.windowId - b.windowId)).map((t) => t.id))`);
   const brief = (s) => (s ? { on: s.on, az: s.az, n: s.panners.length } : null);
+  // 期望的方位：从浏览器读窗口、显示器、设置和手动位置，用 shared.js 的 spatialPlan 算（与后台读取的那段代码无关）
+  const expectedAz = async (ids) => {
+    const raw = await W(`Promise.all([chrome.windows.getAll(), chrome.system.display.getInfo(), chrome.tabs.query({}),
+        chrome.storage.sync.get('tc.settings'), chrome.storage.session.get('ws.spatialManual')])
+      .then(([ws, ds, ts, s, m]) => ({
+        ws: ws.map((w) => ({ id: w.id, state: w.state, left: w.left, top: w.top, width: w.width, height: w.height })),
+        ds: ds.map((d) => ({ id: d.id, name: d.name, isPrimary: d.isPrimary, bounds: d.bounds })),
+        ts: ts.map((t) => ({ id: t.id, windowId: t.windowId, index: t.index })),
+        ref: s['tc.settings']?.spatialRef ?? '', manual: m['ws.spatialManual'] ?? {} }))`);
+    const windows = {};
+    for (const w of raw.ws) if (w.state !== 'minimized') windows[w.id] = { left: w.left, top: w.top, width: w.width, height: w.height };
+    const tabs = ids.map((id) => raw.ts.find((t) => t.id === id));
+    return [...shared.spatialPlan({ enabled: true, tabs, windows, displays: raw.ds, refId: raw.ref, manual: shared.parseManual(raw.manual) })]
+      .map((p) => p.az);
+  };
 
   // 先把开关关掉：后台这时不会再给谁发方位，下面手动摆的位置不会被它盖掉
   await setSpatialSetting(false);
@@ -426,8 +441,8 @@ export async function e2e(c, worker, check, port, hosts) {
   await sleep(900);
   const got = [];
   for (const id of audible) got.push(brief(await spatial(id)));
-  const wantAz = shared.spatialAzimuths(audible.length);
-  check('空间音频：可听标签按 index 排序拿到方位，与方位分配函数一致',
+  const wantAz = await expectedAz(audible);
+  check('空间音频：可听标签按所在窗口的方向拿到方位（同一窗口按 index 拉开），与 spatialPlan 一致',
     got.every((g, i) => g && g.on === true && g.az === wantAz[i]),
     { audible, wantAz, got });
   check('两路以上同时发声时方位互不相同（分居左右，不只是都在正前）',
@@ -960,7 +975,7 @@ export async function e2e(c, worker, check, port, hosts) {
   const report = (id) => W(`chrome.scripting.executeScript({ target: { tabId: ${id} }, world: 'MAIN',
       func: () => (typeof window.__wsReport === 'function' ? window.__wsReport() : null) })
     .then((fs) => fs[0]?.result ?? null)`);
-  const labels = (n) => [...shared.spatialAzimuths(n)].map((az) => shared.azLabel(az));
+  const labels = async (ids) => (await expectedAz(ids)).map((az) => shared.azLabel(az));
 
   await reopenPopup(false);
   const defaults = await c.eval(`({ closed: [...document.querySelectorAll('details')].every((d) => !d.open),
@@ -1002,14 +1017,15 @@ export async function e2e(c, worker, check, port, hosts) {
   await toFront(idF);
   const pair = await until(audibleIds, (ids) => ids.length === 2 && ids.includes(idH), 8000);
   const uiTwo = await until(pageUi, (u) => u.rows.length === 2 && u.rows.every((r) => r.ok), 5000);
+  const wantTwo = await expectedAz(pair);
   const pagesTwo = [];
   for (const id of pair) pagesTwo.push(brief(await spatial(id)));
   check('弹窗·双标签：确认图形与当前蓝框，左右位置对应页面实际方位',
     pair.length === 2 && uiTwo.spatial.includes('✓') && uiTwo.ok &&
-    same(uiTwo.rows.map((r) => r.az), labels(2)) && uiTwo.rows.every((r) => r.ok && r.mark === '✓') &&
+    same(uiTwo.rows.map((r) => r.az), await labels(pair)) && uiTwo.rows.every((r) => r.ok && r.mark === '✓') &&
     uiTwo.rows[0].x < uiTwo.rows[1].x && uiTwo.rows.filter((r) => r.here).length === 1 && uiTwo.rows[pair.indexOf(idF)]?.here === true &&
     uiTwo.rows[pair.indexOf(idH)]?.title.startsWith('一个标题特别长的页面') &&
-    pagesTwo.every((p, i) => p?.on === true && p.az === shared.spatialAzimuths(2)[i] && p.n >= 1),
+    pagesTwo.every((p, i) => p?.on === true && p.az === wantTwo[i] && p.n >= 1),
     { audible: pair, ui: uiTwo, pages: pagesTwo });
   await c.eval(`(() => { for (const d of document.querySelectorAll('details[open]')) d.querySelector('summary').click(); })()`, P);
   const quietDefaults = await c.eval(`({ text: document.body.innerText, closed: [...document.querySelectorAll('details')].every((d) => !d.open) })`, P);
@@ -1023,7 +1039,7 @@ export async function e2e(c, worker, check, port, hosts) {
   const uiThree = await until(pageUi, (u) => u.rows.length === 3 && u.spatial.includes('2/3'), 5000);
   check('弹窗·部分生效：比例与失败图形，具体原因在展开的详情里',
     trio.length === 3 && !uiThree.spatial.includes('✓') && uiThree.spatial.includes('2/3') && uiThree.rows[atMedia]?.mark === '!' &&
-    !uiThree.ok && same(uiThree.rows.map((r) => r.az), labels(3)) &&
+    !uiThree.ok && same(uiThree.rows.map((r) => r.az), await labels(trio)) &&
     /没有生效/.test(uiThree.rows[atMedia]?.note ?? '') && /没有接上/.test(uiThree.rows[atMedia]?.note ?? '') && uiThree.rows[atMedia]?.ok === false &&
     uiThree.rows[atF]?.ok === true && uiThree.rows[atH]?.ok === true && (await report(idD))?.graph === false,
     { audible: trio, ui: uiThree });

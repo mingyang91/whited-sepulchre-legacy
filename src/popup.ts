@@ -222,12 +222,102 @@
     return node;
   };
 
+  /* ---------- 手动位置：拖动卡片、键盘微调、复位 ----------
+     手动位置写在 storage.session 的 MANUAL_KEY 里（标签 id -> 方位），后台听到变动就重算并发给页面。
+     手动位置覆盖自动位置：窗口再移动也不动它，直到复位、标签关闭或浏览器重启。 */
+  const spatialRef = el<HTMLSelectElement>('spatialRef');
+  const spatialRefRow = el<HTMLElement>('spatialRefRow');
+  const spatialAuto = el<HTMLButtonElement>('spatialAuto');
+  // 写进去之后、后台重算还没到的这一小段时间里，卡片先停在放下的地方，不被旧回复拉回去
+  let pending: { id: number; az: number | null; until: number } | null = null;
+  const PENDING_MS = 1500;
+
+  const writeManual = async (id: number | null, az: number | null): Promise<void> => {
+    const o: Record<string, unknown> = await chrome.storage.session.get(MANUAL_KEY);
+    const manual = id === null ? {} : parseManual(o[MANUAL_KEY]);
+    if (id !== null) {
+      if (az === null) delete manual[id];
+      else manual[id] = Math.round(Math.max(-SPATIAL_MAX_AZ, Math.min(SPATIAL_MAX_AZ, az)));
+    }
+    pending = id === null ? null : { id, az: az === null ? null : manual[id] ?? null, until: Date.now() + PENDING_MS };
+    await chrome.storage.session.set({ [MANUAL_KEY]: manual });
+    show(id === null ? '全部复位到自动位置' : az === null ? '已复位到自动位置' : `已手动放在${azLabel(manual[id] ?? 0)}`, true);
+    rowsShown = '';
+    refreshPage();
+  };
+
+  // 卡片的列：27 列的网格里占 9 列，左边缘从第 1 列（-60°）到第 19 列（+60°）
+  const columnOf = (az: number | null): number => 1 + Math.round((Math.max(-60, Math.min(60, az ?? 0)) + 60) * 18 / 120);
+
+  // 一张卡片的拖动：按下后横向移动超过 4 px 才算拖动，否则还是原来的点击（打开详情）
+  let dragging = false;
+  const makeDraggable = (button: HTMLButtonElement, li: HTMLLIElement, t: SpatialTabStatus): void => {
+    let start: { x: number; az: number; pointer: number } | null = null;
+    let moved = false;
+    let az = t.az ?? 0;
+    button.onpointerdown = (e) => {
+      if (e.button !== 0) return;
+      start = { x: e.clientX, az: t.az ?? 0, pointer: e.pointerId };
+      moved = false;
+      az = start.az;
+      button.setPointerCapture(e.pointerId);
+    };
+    button.onpointermove = (e) => {
+      if (!start || e.pointerId !== start.pointer) return;
+      const dx = e.clientX - start.x;
+      if (!moved && Math.abs(dx) < 4) return;
+      moved = true;
+      dragging = true;
+      button.classList.add('dragging');
+      // 列宽 = 方位区宽度 / 27，18 列对应 120°：每像素 180 / 宽度 度
+      const width = spatialTabs.clientWidth || 1;
+      az = Math.round(Math.max(-60, Math.min(60, start.az + dx * 180 / width)));
+      li.style.gridColumn = `${columnOf(az)} / span 9`;
+      button.title = `${t.title} · ${azLabel(az)} · 手动（拖动中）`;
+    };
+    const end = (e: PointerEvent, commit: boolean): void => {
+      if (!start || e.pointerId !== start.pointer) return;
+      start = null;
+      button.classList.remove('dragging');
+      dragging = false;
+      if (moved && commit) void writeManual(t.id, az);
+      else if (moved) rowsShown = '';
+    };
+    button.onpointerup = (e) => end(e, true);
+    button.onpointercancel = (e) => end(e, false);
+    // 拖动结束时浏览器还会补一个 click：这一下不算点击
+    button.addEventListener('click', (e) => { if (moved) { e.stopImmediatePropagation(); moved = false; } }, { capture: true });
+    button.ondblclick = () => { if (t.manual !== null) void writeManual(t.id, null); };
+    button.onkeydown = (e) => {
+      if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+        e.preventDefault();
+        void writeManual(t.id, (t.az ?? 0) + (e.key === 'ArrowLeft' ? -5 : 5));
+      } else if ((e.key === 'Delete' || e.key === 'Backspace') && t.manual !== null) {
+        e.preventDefault();
+        void writeManual(t.id, null);
+      }
+    };
+  };
+
   // 水平位置按实际分配角度映射；相邻卡片有重叠时才换行，保留左右的真实距离关系。
   let rowsShown = '[]';
-  const paintRows = (rows: SpatialTabStatus[]): void => {
+  const paintRows = (given: SpatialTabStatus[]): void => {
+    if (dragging) return;   // 正在拖的卡片不被每秒的刷新重建
+    const hold = pending && Date.now() < pending.until ? pending : null;
+    if (pending && !hold) pending = null;
+    // 刚放下的那张：后台还没把新位置发出去时，先按放下的位置画；回复跟上了就不再替它画
+    const rows = given.map((t) => {
+      if (!hold || t.id !== hold.id) return t;
+      if (t.manual === hold.az) { pending = null; return t; }
+      return hold.az === null ? t : { ...t, manual: hold.az, az: hold.az };
+    });
     const key = JSON.stringify(rows);
     if (key === rowsShown) return;
     rowsShown = key;
+    const anyManual = rows.some((t) => t.manual !== null);
+    spatialAuto.hidden = !anyManual;
+    spatialRefRow.hidden = spatialRef.options.length <= 2 && !anyManual;
+    spatialRef.hidden = spatialRef.options.length <= 2;
     const occupied: number[][] = [];
     const cards: HTMLLIElement[] = [];
     const diagnostics: HTMLLIElement[] = [];
@@ -235,7 +325,9 @@
       const confirm = spatialConfirmLine(t);
       const mark = t.confirm.kind === 'ok' ? '✓' : t.confirm.kind === 'no-answer' ? '?' : '!';
       const az = azLabel(t.az);
-      const col = 1 + Math.round((Math.max(-60, Math.min(60, t.az ?? 0)) + 60) * 18 / 120);
+      // 位置从哪里来：手动，或者窗口在哪块显示器上（不知道时不写）
+      const source = t.manual !== null ? '手动' : t.screen !== null ? `自动 · 窗口在${t.screen}` : '自动';
+      const col = columnOf(t.az);
       let row = occupied.findIndex((cols) => cols.every((c) => Math.abs(c - col) >= 9));
       if (row < 0) { row = occupied.length; occupied.push([]); }
       occupied[row]?.push(col);
@@ -244,8 +336,9 @@
       li.style.gridRow = String(row + 1);
       const button = document.createElement('button');
       button.type = 'button';
-      button.className = `soundCard ${confirm.tone}${t.current ? ' current' : ''}`;
-      button.title = `${t.title} · ${az}${t.current ? ' · 当前标签' : ''} · ${confirm.text}`;
+      button.className = `soundCard ${confirm.tone}${t.current ? ' current' : ''}${t.manual !== null ? ' manual' : ''}`;
+      button.title = `${t.title} · ${az} · ${source}${t.current ? ' · 当前标签' : ''} · ${confirm.text}`;
+      button.dataset.tab = String(t.id);
       button.setAttribute('aria-label', button.title);
       button.setAttribute('aria-controls', 'spatialDetails');
       button.append(piece('span', 'tabMark', mark), piece('span', 'tabTitle', t.title));
@@ -255,14 +348,53 @@
       diag.tabIndex = -1;
       const title = piece('span', 'diagTitle', `${az} · ${t.title}`);
       title.title = t.title;
-      diag.append(title, piece('div', `note ${confirm.tone}`, confirm.text));
+      diag.append(title, piece('div', `note ${confirm.tone}`, confirm.text), piece('div', 'note', source));
+      if (t.manual !== null) {
+        const reset = document.createElement('button');
+        reset.type = 'button';
+        reset.className = 'ghost';
+        reset.textContent = '复位到自动';
+        reset.onclick = () => { void writeManual(t.id, null); };
+        diag.append(reset);
+      }
       diagnostics.push(diag);
       button.onclick = () => { spatialDetails.open = true; diag.focus(); };
+      makeDraggable(button, li, t);
     }
     spatialTabs.replaceChildren(...cards);
     spatialDiag.replaceChildren(...diagnostics);
     el<HTMLElement>('spatialField').hidden = rows.length === 0;
   };
+
+  spatialAuto.onclick = () => { void writeManual(null, null); };
+
+  // 参照显示器：哪块屏幕的中心算正前方。只有一块显示器时不显示这个选择
+  let refWanted = '';
+  const fillRef = async (): Promise<void> => {
+    let displays: DisplayLite[] = [];
+    try {
+      displays = (await chrome.system.display.getInfo())
+        .filter((d) => d.isEnabled !== false && d.mirroringSourceId === '')
+        .map((d) => ({ id: d.id, name: d.name, isPrimary: d.isPrimary, bounds: d.bounds }));
+    } catch { /* 没有权限：只有主显示器一项 */ }
+    const options = [new Option('主显示器的中心', '')];
+    for (const d of displays) {
+      const where = d.isPrimary ? '（主）' : '';
+      options.push(new Option(`${displayLabel(displays, d)}${where} · ${d.bounds.width}×${d.bounds.height}`, d.id));
+    }
+    spatialRef.replaceChildren(...options);
+    // 设置里的那块已经拔掉时显示主显示器：后台此时也退回主显示器
+    spatialRef.value = options.some((o) => o.value === refWanted) ? refWanted : '';
+    rowsShown = '';
+  };
+  spatialRef.onchange = async () => {
+    const s = await readSettings();
+    refWanted = spatialRef.value;
+    await chrome.storage.sync.set({ [SETTINGS_KEY]: { ...s, spatialRef: refWanted } });
+    show('正前方已更改', true);
+    refreshPage();
+  };
+  try { chrome.system.display.onDisplayChanged.addListener(() => { void fillRef(); }); } catch { /* 没有权限 */ }
 
   // 空间音频开关刚改：手里的状态和还在路上的回复都是改动之前的，先撤下，等新的回复
   const holdSpatial = (): void => {
@@ -419,6 +551,8 @@
     ]);
     const s = changed ?? read;
     fillForm(s);
+    refWanted = s.spatialRef;
+    await fillRef();
     settingsKnown = true;
     paintHeadPage();
     // 弹窗每次打开、设置开着时发一次：后台没有连着就重新连一次（两次短重试用完之后靠这一下恢复），
@@ -436,12 +570,18 @@
 
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area === 'session' && PAUSE_KEY in changes) void refreshPause();
+    if (area === 'session' && MANUAL_KEY in changes) refreshPage();
     // 别的窗口 / 别处改了设置：跟上开关的状态，别显示成相反的
     if (area === 'sync' && SETTINGS_KEY in changes) {
       const s = changed = parseSettings(changes[SETTINGS_KEY]?.newValue);
       const was = parseSettings(changes[SETTINGS_KEY]?.oldValue);
       headNotes++;
       spatial.checked = s.spatial;
+      if (s.spatialRef !== refWanted) {
+        refWanted = s.spatialRef;
+        spatialRef.value = [...spatialRef.options].some((o) => o.value === refWanted) ? refWanted : '';
+        refreshPage();
+      }
       headTracking.checked = headSaved = s.headTracking;
       if (!s.headTracking) { headSeq++; hideHead(); }
       settingsKnown = true;
@@ -471,6 +611,7 @@
         // 不带上它们的话，「保存」会把这两个开关按默认值（空间音频开、头部追踪关）重置
         spatial: spatial.checked,
         headTracking: headTracking.checked,
+        spatialRef: refWanted,
       }),
     });
     filled = el<HTMLTextAreaElement>('hosts').value;

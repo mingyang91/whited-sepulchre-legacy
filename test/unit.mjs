@@ -18,7 +18,7 @@ export const loadShared = (extraGlobals = {}) => {
   const ctx = createContext({ URL, setTimeout, clearTimeout, Promise, Map, Set, console, ...extraGlobals });
   runInContext(readFileSync(`${ROOT}shared.js`, 'utf8'), ctx);
   // const 声明不挂在 global 上，借一段脚本把它们取出来
-  return runInContext('({ inList, listEntry, sameSite, hostOf, pageHost, normalizeHostLine, addHost, removeHost, iconState, parseSettings, parsePause, spatialAzimuths, poseBasis, parseHostStatus, headStatusOf, parsePageReport, spatialConfirmOf, spatialStatusOf, headPageOf, azLabel, spatialLineOf, spatialRowsOf, spatialConfirmLine, headPageLine, tabTitleOf, wsMediaSweep })', ctx);
+  return runInContext('({ inList, listEntry, sameSite, hostOf, pageHost, normalizeHostLine, addHost, removeHost, iconState, parseSettings, parsePause, spatialAzimuths, poseBasis, parseHostStatus, headStatusOf, parsePageReport, spatialConfirmOf, spatialStatusOf, spatialPlan, spreadAzimuths, windowAzimuth, parseManual, refDisplayOf, displayAt, headPageOf, azLabel, spatialLineOf, spatialRowsOf, spatialConfirmLine, headPageLine, tabTitleOf, wsMediaSweep })', ctx);
 };
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -60,7 +60,7 @@ export const runUnit = async (check) => {
     S.iconState(false, true) === 'listed' && S.iconState(false, false) === 'normal');
 
   check('parseSettings 兜底', JSON.stringify(S.parseSettings({ hosts: ['a.com', 3], mode: 'collapse' })) ===
-    JSON.stringify({ hosts: ['a.com'], escScope: 'current', mode: 'collapse', spatial: true, headTracking: false }));
+    JSON.stringify({ hosts: ['a.com'], escScope: 'current', mode: 'collapse', spatial: true, headTracking: false, spatialRef: '' }));
   check('parseSettings：老版本设置里没有 spatial 时补默认值（开），显式的 false 原样保留',
     S.parseSettings({ hosts: [] }).spatial === true && S.parseSettings({ hosts: [], spatial: false }).spatial === false &&
     S.parseSettings({ hosts: [], spatial: 'yes' }).spatial === true);
@@ -234,6 +234,111 @@ export const runUnit = async (check) => {
       { six: S.spatialAzimuths(6), eight: S.spatialAzimuths(8), nine: S.spatialAzimuths(9) });
   }
 
+  // —— 按窗口位置定位：窗口中心相对参照显示器中心的方向；挤在一起的拉开；手动位置覆盖 ——
+  {
+    const same = (x, y) => JSON.stringify(x) === JSON.stringify(y);
+    // 主显示器 1600×900 在左，右边是一块 1280×800（与 chrome.system.display 同一坐标系）
+    const MAIN = { id: 'm', name: '', isPrimary: true, bounds: { left: 0, top: 0, width: 1600, height: 900 } };
+    const SIDE = { id: 's', name: 'DELL U2720Q', isPrimary: false, bounds: { left: 1600, top: 0, width: 1280, height: 800 } };
+    const LEFTSIDE = { id: 'l', name: '', isPrimary: false, bounds: { left: -1920, top: 0, width: 1920, height: 1080 } };
+    const displays = [MAIN, SIDE];
+    const leftHalf = { left: 0, top: 25, width: 800, height: 875 };
+    const rightHalf = { left: 800, top: 25, width: 800, height: 875 };
+    const centered = { left: 200, top: 50, width: 1200, height: 800 };
+    const onSide = { left: 1700, top: 50, width: 1080, height: 700 };
+    const plan = (tabs, windows, over = {}) => S.spatialPlan({ enabled: true, tabs, windows, displays, refId: '', manual: {}, ...over });
+    const azOf = (p) => p.map((x) => x.az);
+
+    check('窗口方向：居中的窗口是正前，左半屏 / 右半屏约 ±26.6°，右边那块显示器中央的窗口在 60° 以外（未夹）；左边的屏幕是负值',
+      S.windowAzimuth(centered, MAIN) === 0 && S.windowAzimuth(leftHalf, MAIN) === -26.6 && S.windowAzimuth(rightHalf, MAIN) === 26.6 &&
+      S.windowAzimuth(onSide, MAIN) === 60.9 && S.windowAzimuth({ left: -1500, top: 0, width: 1000, height: 800 }, MAIN) < -60 &&
+      S.windowAzimuth(undefined, MAIN) === null && S.windowAzimuth(centered, null) === null,
+      { left: S.windowAzimuth(leftHalf, MAIN), side: S.windowAzimuth(onSide, MAIN) });
+    check('参照显示器：选了哪块用哪块，没选或那块已经拔掉时用主显示器；以右边那块为正前时，它上面的窗口是正前、主显示器上的在左边',
+      S.refDisplayOf(displays, 's') === SIDE && S.refDisplayOf(displays, '') === MAIN && S.refDisplayOf(displays, 'gone') === MAIN &&
+      S.refDisplayOf([], '') === null && S.windowAzimuth({ left: 1600, top: 0, width: 1280, height: 800 }, SIDE) === 0 &&
+      S.windowAzimuth(centered, SIDE) < -60);
+    check('窗口在哪块显示器上：按中心点算；都不在时取最近的那块',
+      S.displayAt(displays, 800, 450) === MAIN && S.displayAt(displays, 2000, 400) === SIDE &&
+      S.displayAt(displays, 3500, 400) === SIDE && S.displayAt([], 0, 0) === null);
+
+    const gaps = (a) => a.slice(1).every((v, i) => v - a[i] >= 30 - 0.15);
+    check('拉开：挤在一起的几路围着它们的平均方向等距排开（相邻 30°），已经分开的不动，靠边时推回 [-60, 60]，放不下时均匀铺开',
+      same(S.spreadAzimuths([0, 0]), [-15, 15]) && same(S.spreadAzimuths([0, 0, 0]), [-30, 0, 30]) &&
+      same(S.spreadAzimuths([-26.6, 26.6]), [-26.6, 26.6]) && same(S.spreadAzimuths([-10, 10]), [-15, 15]) &&
+      same(S.spreadAzimuths([60, 61]), [30, 60]) && same(S.spreadAzimuths([-80, -70, 0]), [-60, -30, 0]) &&
+      same(S.spreadAzimuths([0, 0, 0, 0, 0]), [-60, -30, 0, 30, 60]) &&
+      same(S.spreadAzimuths([0, 0, 0, 0, 0, 0]), [-60, -36, -12, 12, 36, 60]) && same(S.spreadAzimuths([]), []) &&
+      // 先合并的一簇拉开之后又碰上左边那一路：再合并一次
+      gaps(S.spreadAzimuths([-20, 0, 5, 10])),
+      { two: S.spreadAzimuths([0, 0]), edge: S.spreadAzimuths([60, 61]), chain: S.spreadAzimuths([-20, 0, 5, 10]) });
+    {
+      // 任意输入：结果有序、都在 [-60, 60] 里、相邻至少 30°（或者放不下时均匀铺开）
+      let seed = 7;
+      const rnd = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648; };
+      let bad = null;
+      for (let k = 0; k < 500 && !bad; k++) {
+        const n = 1 + Math.floor(rnd() * 5);
+        const want = Array.from({ length: n }, () => Math.round((rnd() * 200 - 100) * 10) / 10).sort((a, b) => a - b);
+        const got = S.spreadAzimuths(want);
+        if (got.length !== n || !got.every((v) => v >= -60 && v <= 60) || !gaps(got)) bad = { want, got };
+      }
+      check('拉开（500 组随机输入）：结果有序、都在 [-60, 60] 里、相邻至少 30°', bad === null, bad);
+    }
+
+    // 标签 1 在右半屏的窗口 10，标签 2 在左半屏的窗口 20：顺序与左右无关，只看窗口在哪
+    const lr = plan([{ id: 1, windowId: 10, index: 0 }, { id: 2, windowId: 20, index: 0 }], { 10: rightHalf, 20: leftHalf });
+    check('定位按窗口：右半屏窗口里的标签在右、左半屏的在左，不按标签顺序；带上未拉开的方向和所在显示器',
+      same(azOf(lr), [26.6, -26.6]) && lr[0].raw === 26.6 && lr[0].screen === '主显示器' && lr[0].manual === null, lr);
+    const oneWin = plan([{ id: 1, windowId: 10, index: 3 }, { id: 2, windowId: 10, index: 7 }], { 10: centered });
+    check('同一个窗口里的两路：围着窗口的方向拉开到 ±15°，标签栏里靠左的在左', same(azOf(oneWin), [-15, 15]), oneWin);
+    // 窗口 20 拖到右边那块显示器上
+    const moved = plan([{ id: 1, windowId: 10, index: 0 }, { id: 2, windowId: 20, index: 0 }], { 10: centered, 20: onSide });
+    check('窗口移到右边的显示器：它里面的标签跑到右边（夹在 60°），显示器名字跟着变；另一路留在正前',
+      same(azOf(moved), [0, 60]) && moved[1].screen === 'DELL U2720Q' && moved[1].raw === 60.9, moved);
+    // 标签 2 被拖进窗口 10（windowId 变了）：两路在同一个窗口里
+    const attached = plan([{ id: 1, windowId: 10, index: 0 }, { id: 2, windowId: 10, index: 1 }], { 10: rightHalf, 20: leftHalf });
+    check('标签拖进别的窗口：跟着新窗口走（两路都在右半屏的方向上、再拉开）', same(azOf(attached), [11.6, 41.6]), attached);
+    const refSide = plan([{ id: 1, windowId: 10, index: 0 }, { id: 2, windowId: 20, index: 0 }], { 10: centered, 20: onSide }, { refId: 's' });
+    check('换参照显示器：以右边那块为正前时，主显示器上的窗口在左边尽头、右边那块上的靠近正前', refSide[0].az === -60 && Math.abs(refSide[1].az) < 5, refSide);
+    const threeScreens = S.spatialPlan({ enabled: true, displays: [LEFTSIDE, MAIN, SIDE], refId: '', manual: {},
+      tabs: [{ id: 1, windowId: 1, index: 0 }, { id: 2, windowId: 2, index: 0 }, { id: 3, windowId: 3, index: 0 }],
+      windows: { 1: { left: -1500, top: 0, width: 1000, height: 800 }, 2: centered, 3: onSide } });
+    check('三块显示器左中右各一个窗口：声音左、中、右', same(azOf(threeScreens), [-60, 0, 60]), threeScreens);
+
+    const unknown = plan([{ id: 1, windowId: 10, index: 0 }, { id: 2, windowId: 20, index: 1 }], { 10: centered }, { displays: [] });
+    check('读不到显示器或窗口（最小化）时当作正前，按标签顺序拉开；不写显示器',
+      same(azOf(unknown), [-15, 15]) && unknown.every((p) => p.raw === null && p.screen === null), unknown);
+
+    const two = [{ id: 1, windowId: 10, index: 0 }, { id: 2, windowId: 20, index: 0 }];
+    const wins = { 10: rightHalf, 20: leftHalf };
+    const man = plan(two, wins, { manual: { 2: 45 } });
+    const manBoth = plan(two, wins, { manual: { 1: -50, 2: -50 } });
+    check('手动位置覆盖自动位置：被放的那路用手动方位（来自窗口的方向照旧记着），别的仍按窗口；手动的不被拉开',
+      same(azOf(man), [26.6, 45]) && man[1].manual === 45 && man[1].raw === -26.6 && man[0].manual === null &&
+      same(azOf(manBoth), [-50, -50]), { man, manBoth });
+    const solo = [{ id: 1, windowId: 20, index: 0 }];
+    check('只有一路在发声：没有手动位置时直连（即使窗口偏在一边），被手动放过就定位到那里',
+      plan(solo, wins)[0].az === null && plan(solo, wins)[0].raw === -26.6 && plan(solo, wins, { manual: { 1: 30 } })[0].az === 30);
+    const offPlan = plan(two, wins, { enabled: false, manual: { 1: 30 } });
+    check('开关关着：全部直连，手动位置也不生效', offPlan.every((p) => p.az === null && p.manual === null), offPlan);
+    check('手动位置的存储值：只认非负整数标签 id 与有限数，方位夹回 [-60, 60]',
+      same(S.parseManual({ 5: 30, 6: 90, 7: -200, x: 1, '-1': 3, 8: 'left', 9: Number.NaN, 10: 12.34 }), { 5: 30, 6: 60, 7: -60, 10: 12.3 }) &&
+      same(S.parseManual(null), {}) && same(S.parseManual([1, 2]), {}));
+    check('parseSettings：参照显示器缺字段时是主显示器（空串），字符串原样保留',
+      S.parseSettings({ hosts: [] }).spatialRef === '' && S.parseSettings({ hosts: [], spatialRef: '2300000001' }).spatialRef === '2300000001' &&
+      S.parseSettings({ hosts: [], spatialRef: 3 }).spatialRef === '');
+
+    // 弹窗的状态：唯一一路被手动放过时算定位（active），位置来源跟着带到弹窗
+    const placed = { graph: true, running: true, media: 1, playing: 1, bypass: 0, on: true, panner: true, az: 30, at: 30,
+      poseFrames: 0, poseAgeMs: null, turnErr: null };
+    const soloManual = S.spatialStatusOf({ enabled: true, tabs: [{ title: 'a', current: true, web: true, report: placed,
+      plan: { id: 9, az: 30, raw: -26.6, manual: 30, screen: '主显示器' } }] });
+    check('弹窗状态：唯一一路被手动放过是 active 并确认已生效；标签 id、手动方位、窗口方向和显示器带到弹窗',
+      soloManual.state === 'active' && soloManual.confirmed === 1 && soloManual.tabs[0].id === 9 && soloManual.tabs[0].manual === 30 &&
+      soloManual.tabs[0].raw === -26.6 && soloManual.tabs[0].screen === '主显示器' && soloManual.tabs[0].az === 30, soloManual);
+  }
+
   // —— 弹窗里的工作状态：页面报告的校验、判定和文字。后台发过方位不算数，页面报告与分配一致才算 ——
   {
     // 一份「已生效」的页面报告：音频图在跑、接着一个在出声的媒体、声像节点在分配的方位上、姿态新鲜、朝向跟上了
@@ -295,21 +400,28 @@ export const runUnit = async (check) => {
       C(0, good(0)).kind === 'ok');
 
     const tab = (title, report, over = {}) => ({ title, current: false, web: true, report, ...over });
+    // 后台给每个标签带上它算出的位置（spatialPlan 的结果）。这里的用例只关心确认与文字，
+    // 位置用旧的按顺序分配表补上：两路以上 -> spatialAzimuths(n)，否则直连
+    const statusOf = (o) => {
+      const table = o.enabled && o.tabs.length >= 2 ? S.spatialAzimuths(o.tabs.length) : [];
+      return S.spatialStatusOf({ ...o, tabs: o.tabs.map((t, i) => (t.plan ? t : {
+        ...t, plan: { id: i + 1, az: table[i] ?? null, raw: null, manual: null, screen: null } })) });
+    };
     // 标签被拖动换了位置：后台没有重新分配，页面停在它实际收到的方位上，对照的是后台实际发出的那一个
-    const swapped = S.spatialStatusOf({ enabled: true, tabs: [tab('b', good(30), { sent: 30 }), tab('a', good(-30), { sent: -30 })] });
-    const sentOff = S.spatialStatusOf({ enabled: true, tabs: [tab('a', direct, { sent: null }), tab('b', good(30), { sent: 30 })] });
-    const unsent = S.spatialStatusOf({ enabled: true, tabs: [tab('b', good(30)), tab('a', good(-30))] });
+    const swapped = statusOf({ enabled: true, tabs: [tab('b', good(30), { sent: 30 }), tab('a', good(-30), { sent: -30 })] });
+    const sentOff = statusOf({ enabled: true, tabs: [tab('a', direct, { sent: null }), tab('b', good(30), { sent: 30 })] });
+    const unsent = statusOf({ enabled: true, tabs: [tab('b', good(30)), tab('a', good(-30))] });
     check('定位时对照后台实际发给每个标签的方位：换了位置的标签照实写它所在的方位并确认已生效；后台发的是直连就按直连核对；后台没有记录时按当前顺序算',
       same(swapped.tabs.map((t) => t.az), [30, -30]) && swapped.confirmed === 2 &&
       sentOff.tabs[0].az === null && sentOff.tabs[0].confirm.kind === 'ok' && sentOff.confirmed === 2 &&
       same(unsent.tabs.map((t) => t.az), [-30, 30]) && unsent.confirmed === 0 &&
-      S.spatialStatusOf({ enabled: false, tabs: [tab('a', direct, { sent: 30 })] }).tabs[0].az === null,
+      statusOf({ enabled: false, tabs: [tab('a', direct, { sent: 30 })] }).tabs[0].az === null,
       { swapped: swapped.tabs.map((t) => [t.az, t.confirm.kind]), unsent: unsent.tabs.map((t) => [t.az, t.confirm.kind]) });
-    const off = S.spatialStatusOf({ enabled: false, tabs: [tab('a', direct), tab('b', direct)] });
-    const silent = S.spatialStatusOf({ enabled: true, tabs: [] });
-    const single = S.spatialStatusOf({ enabled: true, tabs: [tab('a', direct, { current: true })] });
-    const two = S.spatialStatusOf({ enabled: true, tabs: [tab('a', good(-30), { current: true }), tab('b', good(30))] });
-    const three = S.spatialStatusOf({ enabled: true, tabs: [tab('a', good(-60)), tab('b', good(0)), tab('c', good(60))] });
+    const off = statusOf({ enabled: false, tabs: [tab('a', direct), tab('b', direct)] });
+    const silent = statusOf({ enabled: true, tabs: [] });
+    const single = statusOf({ enabled: true, tabs: [tab('a', direct, { current: true })] });
+    const two = statusOf({ enabled: true, tabs: [tab('a', good(-30), { current: true }), tab('b', good(30))] });
+    const three = statusOf({ enabled: true, tabs: [tab('a', good(-60)), tab('b', good(0)), tab('c', good(60))] });
     const line = (s) => S.spatialLineOf(s).text;
     check('关闭、无声音、单标签居中分别显示；单标签保留居中卡片，健康多标签显示确认标记',
       off.state === 'off' && off.tabs.every((t) => t.az === null) && /关闭/.test(line(off)) && S.spatialRowsOf(off).length === 0 &&
@@ -325,14 +437,14 @@ export const runUnit = async (check) => {
     const combos = [];
     for (const a of Object.keys(kinds)) for (const b of Object.keys(kinds)) for (const c of Object.keys(kinds)) {
       const az = S.spatialAzimuths(3);
-      const s = S.spatialStatusOf({ enabled: true, tabs: [a, b, c].map((k, i) => tab(k, kinds[k](az[i]))) });
+      const s = statusOf({ enabled: true, tabs: [a, b, c].map((k, i) => tab(k, kinds[k](az[i]))) });
       const l = S.spatialLineOf(s);
       const all = a === 'ok' && b === 'ok' && c === 'ok';
       combos.push(l.text.includes('✓') === all && (l.tone === 'ok') === all &&
         s.confirmed === [a, b, c].filter((k) => k === 'ok').length);
     }
-    const partial = S.spatialStatusOf({ enabled: true, tabs: [tab('a', good(-30)), tab('b', null)] });
-    const none = S.spatialStatusOf({ enabled: true, tabs: [tab('a', null), tab('b', null)] });
+    const partial = statusOf({ enabled: true, tabs: [tab('a', good(-30)), tab('b', null)] });
+    const none = statusOf({ enabled: true, tabs: [tab('a', null), tab('b', null)] });
     check('任一标签未知或失败就不显示整体成功；27 种组合保留确认边界，部分生效标明比例',
       combos.length === 27 && combos.every(Boolean) && !line(partial).includes('✓') && line(partial).includes('1/2') &&
       line(none).includes('?') && S.spatialLineOf(none).tone === 'bad', { partial: line(partial), none: line(none) });
@@ -352,8 +464,8 @@ export const runUnit = async (check) => {
       rows.map((r) => r.text));
 
     // 本该直连的标签，页面却报声像节点还在：不能照写「普通立体声」「保持居中」
-    const offStuck = S.spatialStatusOf({ enabled: false, tabs: [tab('a', good(-30)), tab('b', direct)] });
-    const singleStuck = S.spatialStatusOf({ enabled: true, tabs: [tab('a', good(30))] });
+    const offStuck = statusOf({ enabled: false, tabs: [tab('a', good(-30)), tab('b', direct)] });
+    const singleStuck = statusOf({ enabled: true, tabs: [tab('a', good(30))] });
     check('开关关着或只有 1 个在发声时，页面报告还停在原来的位置上就照实说，并把那个标签列出来',
       line(offStuck).includes('!') && S.spatialRowsOf(offStuck).length === 1 && S.spatialRowsOf(offStuck)[0].title === 'a' &&
       line(singleStuck).includes('!') && S.spatialRowsOf(singleStuck).length === 1 &&
@@ -361,9 +473,9 @@ export const runUnit = async (check) => {
       { off: line(offStuck), single: line(singleStuck) });
 
     // 开关关着或只有 1 个在发声时，扩展进得去的页面没有回答：不能照写「普通立体声」「保持居中」
-    const offSilent = S.spatialStatusOf({ enabled: false, tabs: [tab('a', null), tab('b', direct)] });
-    const singleSilent = S.spatialStatusOf({ enabled: true, tabs: [tab('a', null)] });
-    const offInner = S.spatialStatusOf({ enabled: false, tabs: [tab('a', null, { web: false })] });
+    const offSilent = statusOf({ enabled: false, tabs: [tab('a', null), tab('b', direct)] });
+    const singleSilent = statusOf({ enabled: true, tabs: [tab('a', null)] });
+    const offInner = statusOf({ enabled: false, tabs: [tab('a', null, { web: false })] });
     check('开关关着或只有 1 个在发声时，有页面没有回答就写无法确认并把它列出来；扩展进不去的页面里本来就没有定位，不列',
       line(offSilent).includes('?') && S.spatialLineOf(offSilent).tone === 'bad' &&
       S.spatialRowsOf(offSilent).length === 1 && S.spatialRowsOf(offSilent)[0].title === 'a' &&
