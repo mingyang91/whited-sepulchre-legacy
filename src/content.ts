@@ -52,53 +52,52 @@
     }, true);
   }
 
-  /* ================= 响度心跳中继：页面 -> chrome.storage -> 页面 =================
-     MAIN world 拿不到 chrome.storage，isolated world 负责落盘和回灌，
-     这样不同域名的标签页也能互相看见（storage 是全站共享的，不按 origin 隔离）。 */
-  const KEY = 'lc:board';
-
-  const readBoard = async (): Promise<Record<string, BoardEntry>> => {
-    const o = await chrome.storage.local.get({ [KEY]: {} });
-    const raw: unknown = o[KEY];
-    return raw !== null && typeof raw === 'object' ? (raw as Record<string, BoardEntry>) : {};
-  };
+  /* ================= 响度心跳中继：页面 -> 后台 -> 页面 =================
+     MAIN world 拿不到 chrome.*，isolated world 经一条长连接把心跳交给后台。板子只在后台内存里维护一份：
+     只有一个写者，各标签不会互相覆盖条目，也不落盘。不同域名的标签页经后台互相看见。
+     只有建了音频图的页面才会发心跳，所以也只有它们会连上来、收到板子。 */
+  const BOARD_PORT = 'lc-board';   // 与 background.ts 的 BOARD_PORT 一致
+  let boardPort: chrome.runtime.Port | null = null;
 
   const push = (board: Record<string, BoardEntry>): void => {
     try { window.postMessage({ __tc: 'board', board }, '*'); } catch { /* 页面已卸载 */ }
+  };
+
+  const openBoardPort = (): chrome.runtime.Port | null => {
+    if (dead) return null;
+    if (boardPort) return boardPort;
+    try {
+      const p = chrome.runtime.connect({ name: BOARD_PORT });
+      p.onMessage.addListener((m: unknown) => {
+        const board: unknown = m !== null && typeof m === 'object' && 'board' in m ? m.board : undefined;
+        if (board !== null && typeof board === 'object') push(board as Record<string, BoardEntry>);
+      });
+      // 后台被回收时端口断开：下一拍心跳再连。扩展已失效时 connect 会同步抛错，在下面判死
+      p.onDisconnect.addListener(() => {
+        void chrome.runtime.lastError;
+        if (boardPort === p) boardPort = null;
+      });
+      boardPort = p;
+      return p;
+    } catch {
+      dead = true;
+      return null;
+    }
   };
 
   window.addEventListener('message', (e: MessageEvent) => {
     if (dead || e.source !== window) return;
     const d = e.data as Partial<Beat> & { __tc?: string };
     if (!d || d.__tc !== 'beat' || typeof d.id !== 'string') return;
-
-    readBoard().then((board) => {
-      const now = Date.now();
-      for (const k of Object.keys(board)) {
-        if (now - (board[k]?.ts ?? 0) > 5000) delete board[k];
-      }
-      board[d.id as string] = {
-        id: d.id as string,
-        db: typeof d.db === 'number' ? d.db : -100,
-        ts: typeof d.ts === 'number' ? d.ts : now,
-        ...(typeof d.playing === 'number' ? { playing: d.playing } : {}),
-      };
-      return chrome.storage.local.set({ [KEY]: board });
-    }).catch(() => { dead = true; });
+    const entry: BoardEntry = {
+      id: d.id,
+      db: typeof d.db === 'number' ? d.db : -100,
+      ts: typeof d.ts === 'number' ? d.ts : Date.now(),
+      ...(typeof d.playing === 'number' ? { playing: d.playing } : {}),
+    };
+    const port = openBoardPort();
+    try { port?.postMessage({ entry }); } catch { if (boardPort === port) boardPort = null; }
   });
-
-  try {
-    chrome.storage.onChanged.addListener((changes, area) => {
-      const change = changes[KEY];
-      if (area === 'local' && change) {
-        const next: unknown = change.newValue;
-        push(next !== null && typeof next === 'object' ? (next as Record<string, BoardEntry>) : {});
-      }
-    });
-    readBoard().then(push).catch(() => { dead = true; });
-  } catch {
-    dead = true;
-  }
 
   /* ================= 空间音频：后台分配的方位转给页面 =================
      方位由后台按可听标签算出（见 background.ts），经 chrome.tabs.sendMessage 到这里；

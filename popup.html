@@ -16,6 +16,33 @@
   #siteState{flex:1;min-width:0;overflow-wrap:anywhere}
   #pauseState.on{color:#fb3}
   button.ghost{background:#3a3a3a}
+  [hidden]{display:none!important}
+  #headRow{margin-top:6px}
+  #headState{flex:1;min-width:0}
+  .note{margin-top:6px;color:#aaa;overflow-wrap:anywhere}
+  .ok{color:#7c7}
+  .bad{color:#fb3}
+  .compactToggle{justify-content:space-between;margin:0}
+  .compactToggle input{margin-left:0}
+  .compactToggle small{color:#aaa;font-size:10px}
+  .fieldAxis{display:flex;justify-content:space-between;color:#888;margin-top:8px;font-size:10px}
+  #spatialTabs{display:grid;grid-template-columns:repeat(27,minmax(0,1fr));grid-auto-rows:38px;gap:5px 0;list-style:none;margin:4px 0 0;padding:0;max-height:167px;overflow-y:auto;scrollbar-gutter:stable;background:linear-gradient(90deg,transparent 49.7%,#333 49.7%,#333 50.3%,transparent 50.3%)}
+  #spatialTabs::-webkit-scrollbar{width:6px}
+  #spatialTabs::-webkit-scrollbar-thumb{background:#555;border-radius:3px}
+  #spatialTabs li{min-width:0;margin:0 2px}
+  .soundCard{box-sizing:border-box;width:100%;height:38px;margin:0;padding:3px 5px;background:#232323;border:1px solid #444;border-radius:5px;display:flex;align-items:center;gap:4px;text-align:left}
+  .soundCard.current{border-color:#8ab4f8;box-shadow:inset 0 -2px #8ab4f8}
+  .soundCard:focus-visible,summary:focus-visible{outline:2px solid #8ab4f8;outline-offset:1px}
+  .tabMark{flex:none;font-size:14px}
+  .tabTitle{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#ddd}
+  details{margin-top:7px;color:#aaa;overflow-wrap:anywhere}
+  summary{cursor:pointer;width:fit-content}
+  .diagnostics{padding:4px 0}
+  .diagnostics p{margin:4px 0}
+  #spatialDiag{list-style:none;margin:0;padding:0;max-height:180px;overflow-y:auto}
+  #spatialDiag li{padding:5px 0;border-bottom:1px solid #333}
+  .diagTitle{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#ddd}
+  #headRetry{width:auto;padding:4px 8px;margin-top:4px}
   section{margin-bottom:12px;padding-bottom:10px;border-bottom:1px solid #2a2a2a}
 </style>
 <section>
@@ -23,14 +50,37 @@
   <div class="row"><span id="pauseState">…</span><button id="pauseToggle">…</button></div>
 </section>
 <section>
-  <h1>空间音频（按标签页定位）</h1>
-  <label><input type="checkbox" id="spatial"> 正在发声的标签页分居左右（HRTF，需戴耳机）</label>
-  <div class="hint">改动立刻生效；关掉后所有标签回到正常立体声</div>
+  <label class="compactToggle"><span><input type="checkbox" id="spatial"> 空间音频</span><small>耳机 · HRTF</small></label>
+  <div id="spatialState" class="note" role="status">读取中…</div>
+  <div id="spatialField" hidden>
+    <div class="fieldAxis" aria-hidden="true"><span>左</span><span>前</span><span>右</span></div>
+    <ul id="spatialTabs" aria-label="发声标签的分配方位"></ul>
+  </div>
+  <details id="spatialDetails">
+    <summary id="spatialSummary">详情</summary>
+    <div class="diagnostics">
+      <p>两个以上发声标签按方位分开；单标签居中。关闭后恢复普通立体声。</p>
+      <p>✓ 已确认 · ? 未确认 · ! 异常 · 蓝框为当前标签</p>
+      <p id="spatialReason" hidden></p>
+      <ul id="spatialDiag" aria-label="各标签诊断"></ul>
+    </div>
+  </details>
 </section>
 <section>
-  <h1>头部追踪（实验）</h1>
-  <label><input type="checkbox" id="headTracking"> 头部追踪（需要本机程序）</label>
-  <div class="hint">开着时 AirPods 转头会带动听者朝向；关掉立刻复位。没装 host 时保持关闭即可</div>
+  <label class="compactToggle"><span><input type="checkbox" id="headTracking"> 头部追踪</span><small>实验</small></label>
+  <div id="headRow" class="row" hidden><span id="headState" role="status"></span></div>
+  <details id="headDetails">
+    <summary id="headSummary">详情</summary>
+    <div class="diagnostics">
+      <p>姿态来自本机程序；转头数据广播给所有可接收的标签。关闭追踪后朝向复位。</p>
+      <p id="headReason" hidden></p>
+      <p id="headRate" hidden></p>
+      <p>当前页样本：仅诊断此页，不代表追踪的作用范围。</p>
+      <div id="headPage" class="note" hidden></div>
+      <div id="headDiag" hidden></div>
+      <button id="headRetry" class="ghost" hidden>重新检测</button>
+    </div>
+  </details>
 </section>
 <section id="site" hidden>
   <h1>当前页面</h1>

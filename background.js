@@ -432,28 +432,31 @@ const audibleTabs = async () => {
 // 过一遍 HRTF 只会把立体声磨成单声道、还改音色，什么也没换来，不如让它直连。
 const spatialise = (settings, audibleCount) => settings.spatial && audibleCount >= 2;
 // 按当前的可听集合重算方位，只给方位变了的标签发一条 ws-place。
-const syncSpatial = async () => {
+// 多次调用排成一条链：后一次一定在前一次记好 lastPlaced 之后才读快照，旧快照不会晚于新快照发出。
+// 链上不等发送结果：发往被冻结标签的消息可能几分钟都不回，等它会把后面的重算一起卡住。
+let spatialChain = Promise.resolve();
+const syncSpatialNow = async () => {
     const [settings, audible, all] = await Promise.all([getSettings(), audibleTabs(), chrome.tabs.query({})]);
     const on = spatialise(settings, audible.length);
     const azimuths = on ? spatialAzimuths(audible.length) : [];
     const want = new Map();
     audible.forEach((t, i) => { if (t.id !== undefined)
         want.set(t.id, azimuths[i] ?? 0); });
-    let sent = 0;
-    await Promise.all(all.map(async (t) => {
+    for (const t of all) {
         const id = t.id;
         if (id === undefined || t.discarded)
-            return;
+            continue;
         const target = on ? want.get(id) : undefined;
         const prev = lastPlaced.get(id);
         if (target === undefined ? prev === PLACE_OFF : prev === target)
-            return; // 没变化
-        const ok = await sendPlace(id, target !== undefined, target ?? 0);
+            continue; // 没变化
         lastPlaced.set(id, target ?? PLACE_OFF);
-        if (ok)
-            sent++;
-    }));
-    return sent;
+        void sendPlace(id, target !== undefined, target ?? 0);
+    }
+};
+const syncSpatial = () => {
+    spatialChain = spatialChain.then(syncSpatialNow, syncSpatialNow).catch(() => undefined);
+    return spatialChain;
 };
 // content script 启动时来问自己的方位。不走 lastPlaced：标签刷新前后 id 不变，
 // 页面里的音频图却是全新的，必须每次都按当前的可听集合算一条发回去。
@@ -473,15 +476,24 @@ const handleSpatialHello = async (tabId) => {
    host 与扩展之间是 Chrome 的 Native Messaging：两端都是 4 字节小端长度 + UTF-8 JSON。
    connectNative 把 host 的帧去掉长度头后作为对象交给 onMessage，所以扩展侧看到的是已经切好的对象；
    真正需要处理跨 chunk 切帧的是 host 读 stdin 的那一侧（tools/sim-pose.mjs 的 createFrameParser，
-   test/unit.mjs 里逐字节喂给它验证过）。这里做的是逐帧校验与广播。
-   host 不在是默认状态：只有设置打开才连接，失败静默退避，不写日志。 */
+   test/unit.mjs 里逐字节喂给它验证过）。这里做的是逐帧校验、广播，以及记下这条链路卡在哪一步。
+   host 不在是默认状态：只有设置打开才连接，失败不写日志，原因留给 popup 的状态行显示。 */
 const NATIVE_HOST = 'com.whitedsepulchre.spatial_probe';
-// 1s -> 5s -> 30s -> 5min，之后保持 5min
-const POSE_RETRY_MS = [1000, 5000, 30000, 300000];
-let posePort = null;
+// 断开后只做两次短重试。没有打开的连接时 service worker 约 30 秒空闲就被回收，更长的定时器不保证执行；
+// 之后的重连由三件事触发：service worker 被唤醒（顶层的 syncHeadTrackingSetting）、
+// popup 打开时的一次 head-retry、用户点「重新检测」。
+const POSE_RETRY_MS = [1000, 5000];
+let poseConn = null;
 let poseEnabled = false;
+// 是不是 macOS：第一次同步设置时查一次；查之前是 null
+let poseMac = null;
+// 平台没查到时的原因（已限长）；查到之后是 null
+let posePlatformError = null;
 let poseRetry = 0;
 let poseTimer = null;
+// 最近一次断开时 Chrome 给的 lastError 原文（可能是空串，显示前由 headStatusOf 限长）；
+// 没有断开过、或开关关掉之后是 null
+let poseFailure = null;
 let latestPose = null;
 // 广播用的标签 id 缓存：25–60 帧/秒不适合每帧都查一次 tabs
 let poseTabs = [];
@@ -509,13 +521,35 @@ const poseFromHost = (raw) => {
         return null;
     if (typeof m.t !== 'number' || !Number.isFinite(m.t))
         return null;
+    // 页面用同一个 poseBasis 换算朝向：它认不了的四元数（长度为零）在这里也不算一帧姿态，
+    // 免得帧率在数、页面却一帧都没用上
+    if (!poseBasis(q))
+        return null;
     return { q: [...q], t: m.t };
 };
-const postPose = (message) => {
-    for (const id of poseTabs) {
-        // 没有内容脚本的标签（chrome://、扩展页）会 reject，静默跳过
-        chrome.tabs.sendMessage(id, message).catch(() => undefined);
+// 每个标签最多一条姿态在路上：上一条还没回（标签被冻结、渲染进程忙）时只记下最新一帧，
+// 回来之后补发这一帧。被冻结的标签因此最多压着一条消息，不会每秒在浏览器主进程里多出几十条。
+const poseInFlight = new Set();
+const posePending = new Map();
+const sendPoseTo = (id, message) => {
+    if (poseInFlight.has(id)) {
+        posePending.set(id, message);
+        return;
     }
+    poseInFlight.add(id);
+    // 没有内容脚本的标签（chrome://、扩展页）会 reject，静默跳过
+    chrome.tabs.sendMessage(id, message).catch(() => undefined).finally(() => {
+        poseInFlight.delete(id);
+        const next = posePending.get(id);
+        if (next) {
+            posePending.delete(id);
+            sendPoseTo(id, next);
+        }
+    });
+};
+const postPose = (message) => {
+    for (const id of poseTabs)
+        sendPoseTo(id, message);
 };
 const broadcastPose = (pose) => {
     latestPose = pose;
@@ -523,21 +557,28 @@ const broadcastPose = (pose) => {
 };
 const broadcastReset = () => {
     latestPose = null;
-    const message = { type: 'ws-pose', q: null, t: 0 };
-    // 先按缓存发一遍，再刷新一次列表补上刚打开的标签
-    postPose(message);
-    void refreshPoseTabs().then(() => postPose(message));
+    const reset = { type: 'ws-pose', q: null, t: 0 };
+    postPose(reset);
+    // 再刷新一次标签列表，补上缓存里没有的标签。这期间开关又被打开、并且已经有新姿态的话，
+    // 补发的是新姿态；没有新姿态就仍然是复位，页面不会停在旧朝向上
+    void refreshPoseTabs().then(() => {
+        postPose(latestPose ? { type: 'ws-pose', q: [...latestPose.q], t: latestPose.t } : reset);
+    });
 };
+// 取消排着的重试，并让当前端口退休：先摘掉 poseConn 再断开，
+// 之后这个端口上再来的帧和断开回调都对不上 poseConn，不会改状态。
+// 这条连接留下的最近一帧姿态一起作废：新开的标签页不该拿到上一条连接的朝向
 const stopPosePort = () => {
     if (poseTimer !== null) {
         clearTimeout(poseTimer);
         poseTimer = null;
     }
-    const p = posePort;
-    posePort = null;
-    if (p) {
+    const conn = poseConn;
+    poseConn = null;
+    latestPose = null;
+    if (conn) {
         try {
-            p.disconnect();
+            conn.port.disconnect();
         }
         catch { /* 已经断开 */ }
     }
@@ -545,7 +586,9 @@ const stopPosePort = () => {
 const schedulePoseRetry = () => {
     if (!poseEnabled || poseTimer !== null)
         return;
-    const delay = POSE_RETRY_MS[Math.min(poseRetry, POSE_RETRY_MS.length - 1)] ?? 300000;
+    const delay = POSE_RETRY_MS[poseRetry];
+    if (delay === undefined)
+        return; // 两次短重试用完：不再排定时器
     poseRetry++;
     poseTimer = setTimeout(() => {
         poseTimer = null;
@@ -553,53 +596,248 @@ const schedulePoseRetry = () => {
     }, delay);
 };
 const connectPose = () => {
-    if (!poseEnabled || posePort)
+    // 只在查明是 macOS 之后连；平台还没查到时不猜
+    if (!poseEnabled || poseMac !== true || poseConn)
         return;
     let port;
     try {
         port = chrome.runtime.connectNative(NATIVE_HOST);
     }
-    catch {
+    catch (err) {
+        poseFailure = err instanceof Error ? err.message : String(err);
         schedulePoseRetry();
         return;
     }
-    posePort = port;
+    const conn = { port, openedAt: performance.now(), host: null, lastPoseAt: null, stamps: [] };
+    poseConn = conn;
     port.onMessage.addListener((raw) => {
+        if (poseConn !== conn)
+            return; // 已退休的端口：迟到的帧不算数
+        if (typeof raw === 'object' && raw !== null && 'type' in raw && raw.type === 'status') {
+            // 状态帧：版本或字段不合约定就整帧忽略，保留上一帧合法的状态
+            const status = parseHostStatus(raw);
+            if (status)
+                conn.host = status;
+            return;
+        }
         const pose = poseFromHost(raw);
         if (!pose)
             return;
-        poseRetry = 0; // 真的收到帧才算连上，重置退避
+        const now = performance.now();
+        conn.lastPoseAt = now;
+        conn.stamps.push(now);
+        while ((conn.stamps[0] ?? now) < now - 1000)
+            conn.stamps.shift();
+        poseRetry = 0; // 真的收到姿态帧才算连上，重置重试
         broadcastPose(pose);
     });
     port.onDisconnect.addListener(() => {
-        // 读一次 lastError，避免 Chrome 当成未处理的错误；host 不在就安静重连
-        void chrome.runtime.lastError;
-        if (posePort === port)
-            posePort = null;
-        if (poseEnabled)
-            schedulePoseRetry();
+        // 先读 lastError：不读的话 Chrome 会记一条 Unchecked runtime.lastError
+        const message = chrome.runtime.lastError?.message ?? '';
+        if (poseConn !== conn)
+            return; // 已退休的端口：不改状态，也不排重试
+        poseConn = null;
+        latestPose = null;
+        poseFailure = message;
+        schedulePoseRetry();
     });
 };
+// 同一个值再来一次不做任何事：两次短重试用完之后，不该由一次无关的调用悄悄补连
 const setHeadTracking = (on) => {
-    if (on === poseEnabled) {
-        if (on && !posePort)
-            connectPose();
+    if (on === poseEnabled)
         return;
-    }
     poseEnabled = on;
+    poseRetry = 0;
     if (on) {
-        poseRetry = 0;
         void refreshPoseTabs();
         connectPose();
     }
     else {
         stopPosePort();
+        poseFailure = null;
         broadcastReset();
     }
 };
-const syncHeadTrackingSetting = async () => {
-    const s = await getSettings();
-    setHeadTracking(s.headTracking);
+// 按存着的设置对齐的那几步排成一条链，按先后生效；链上的每一环都接住拒绝，调用点可以直接 void
+let headChain = Promise.resolve();
+const queueHead = (step) => {
+    headChain = headChain.then(step, step).catch(() => undefined);
+    return headChain;
+};
+// 每收到一次开关变动事件加一：比它早开始的设置读取作废，事件带来的值更新
+let headEpoch = 0;
+// 查一次是不是 macOS；查不到就保持未知、不连，记下原因，下一次再查
+const ensurePlatform = async () => {
+    if (poseMac !== null)
+        return;
+    try {
+        poseMac = (await chrome.runtime.getPlatformInfo()).os === 'mac';
+    }
+    catch (err) {
+        posePlatformError = clampDiag(`查不到运行平台：${err instanceof Error ? err.message : String(err)}`);
+        return;
+    }
+    posePlatformError = null;
+    // 开关开着、之前因为平台未知没有连成的，现在补上
+    if (poseEnabled)
+        connectPose();
+};
+// 按存着的设置对齐：service worker 每次起来、浏览器启动、弹窗要求重连时用。读设置失败时保持现状
+const syncHeadTrackingSetting = () => queueHead(async () => {
+    await ensurePlatform();
+    const epoch = headEpoch;
+    const { headTracking } = await getSettings();
+    if (epoch === headEpoch)
+        setHeadTracking(headTracking);
+});
+// 设置变动事件：直接用事件带来的新旧值，当场生效，不排在还没读完的设置读取后面，也不再读一次 storage
+// （读失败就会漏掉这次关闭）。开关本身没变（改的是域名列表之类）就什么也不做
+const applyHeadTrackingChange = (was, on) => {
+    if (was === on)
+        return;
+    headEpoch++;
+    // 关掉时后台若是刚被这个事件叫醒的，它本来就没在连，但页面可能还停在回收之前的朝向上
+    if (!on && !poseEnabled)
+        broadcastReset();
+    else
+        setHeadTracking(on);
+    if (on)
+        void queueHead(ensurePlatform);
+};
+// 只由此刻观察到的事实算出状态（判定规则在 shared.ts 的 headStatusOf）：端口开着不等于在工作
+const headStatusNow = () => {
+    const now = performance.now();
+    const conn = poseConn;
+    const status = headStatusOf({
+        enabled: poseEnabled,
+        mac: poseMac,
+        connected: conn !== null,
+        failure: poseFailure,
+        connectedMs: conn ? now - conn.openedAt : 0,
+        host: conn ? conn.host : null,
+        poseAgeMs: conn && conn.lastPoseAt !== null ? now - conn.lastPoseAt : null,
+        hz: conn ? conn.stamps.filter((at) => at >= now - 1000).length : 0,
+    });
+    // 平台没查到时还没有连过：把原因带上，状态行下面那一行会显示它，旁边有「重新检测」
+    return poseEnabled && posePlatformError !== null ? { ...status, error: posePlatformError } : status;
+};
+// popup 每秒问一次：只读，不重连。先等排着的设置同步跑完，刚被唤醒时回的才是按设置算的状态
+const readHead = async () => {
+    await headChain;
+    return headStatusNow();
+};
+// 重连一次。两种来路：
+// - 用户点「重新检测」（auto 为假）：当前端口退休、排着的重试取消、上次的失败原因作废、重试次数清零，立刻重连；
+// - 弹窗打开或开关刚勾上（auto 为真）：此刻有打开的端口、或者排着短重试，就什么都不做，只回状态。
+//   连着的不动：重启本机程序会打断正在工作的追踪，也会打断屏幕上正等着用户点的系统授权弹窗；
+//   排着重试的也不动：刚失败过一次，马上会自己再试，不必多连一次。
+// 先退休再对齐设置，最后只在一处发起连接：一次重试最多拉起一次本机程序
+const retryHead = async (auto) => {
+    if (auto) {
+        await headChain; // 刚被唤醒时，等顶层那次按设置的连接先有结果
+        if (poseConn || poseTimer !== null)
+            return headStatusNow();
+    }
+    stopPosePort();
+    poseFailure = null;
+    poseRetry = 0;
+    await syncHeadTrackingSetting();
+    // 排着重试说明对齐设置时已经连过一次并且失败了，不再连第二次
+    if (poseEnabled && !poseConn && poseTimer === null)
+        connectPose();
+    return headStatusNow();
+};
+/* ================= 页面一侧的确认（弹窗里的工作状态） =================
+   后台给标签发过方位、在往标签广播姿态，都只说明后台做了什么；页面里的声音有没有真的被放到那里、
+   听者朝向有没有真的在动，要页面自己报。做法是弹窗来问时，后台用 chrome.scripting.executeScript 到页面的
+   MAIN world 里读一次 main-core 的自述（window.__wsReport）：
+   - 用的是已有的 scripting 权限和 <all_urls>，与全局暂停同一个机制，不新增权限；
+   - 只在弹窗开着时每秒读一次，页面平时不往外推任何东西，姿态那条每秒 25 到 60 帧的通道一点没动；
+   - 读的就是声音所在的那个世界，中间不经过 content script，所以扩展重新加载后还没刷新的页面也照实报
+     （它收不到新的方位，报出来的就是「没有收到位置」）；
+   - 页面进不去（chrome://）、卡住不回、或者还是没有自述的旧版本时，限时之后一律当作没有回答，不猜。 */
+/** 等一个页面回答的上限。比弹窗的轮询间隔短：一个页面不回答，不该让整份状态迟到 */
+const PROBE_TIMEOUT_MS = 600;
+/** 浏览器拒绝了读取：扩展进不去这个页面（chrome://、应用商店这类），和「页面没有回答」分开说 */
+const PROBE_BLOCKED = 'blocked';
+const probing = new Map();
+const probePage = (tabId) => {
+    let probe = probing.get(tabId);
+    if (probe?.late)
+        return Promise.resolve(null);
+    if (!probe) {
+        const run = chrome.scripting.executeScript({
+            target: { tabId },
+            world: 'MAIN',
+            func: () => (typeof window.__wsReport === 'function' ? window.__wsReport() : null),
+        }).then((frames) => parsePageReport(frames[0]?.result), () => PROBE_BLOCKED); // 进不去的页面、已关闭的标签
+        const entry = { run, late: false };
+        probing.set(tabId, entry);
+        void run.then(() => { if (probing.get(tabId) === entry)
+            probing.delete(tabId); });
+        probe = entry;
+    }
+    const waiting = probe;
+    const { promise, resolve } = Promise.withResolvers();
+    const timer = setTimeout(() => { waiting.late = true; resolve(null); }, PROBE_TIMEOUT_MS);
+    void waiting.run.then((report) => { clearTimeout(timer); resolve(report); });
+    return promise;
+};
+// 收一遍事实并算出状态。activeTab 是弹窗所在窗口的当前标签（弹窗自己查了报上来），没有就是 null。
+// 判定规则都在 shared.ts（spatialStatusOf、headPageOf），这里只负责把事实收齐
+const collectPageStatus = async (activeTab) => {
+    // 头部追踪的状态在读页面之前取一次：它决定要不要读当前标签
+    const head = headStatusNow();
+    const [settings, audible, current] = await Promise.all([
+        getSettings(),
+        audibleTabs(),
+        activeTab === null ? Promise.resolve(null) : chrome.tabs.get(activeTab).catch(() => null),
+    ]);
+    const ids = new Set();
+    for (const t of audible)
+        if (t.id !== undefined)
+            ids.add(t.id);
+    // 当前标签只在后台正在收姿态时才去读：别的时候它的报告用不上
+    if (head.state === 'streaming' && current?.id !== undefined && !current.discarded)
+        ids.add(current.id);
+    const reports = new Map();
+    await Promise.all([...ids].map(async (id) => { reports.set(id, await probePage(id)); }));
+    // 读完页面再取一次：等页面的这段时间里姿态停了的话，不拿等之前的「在收」去配页面的报告
+    const headAfter = headStatusNow();
+    const seen = (t) => {
+        const got = t.id === undefined ? null : reports.get(t.id) ?? null;
+        return {
+            web: pageHost(t.url ?? t.pendingUrl) !== null && got !== PROBE_BLOCKED,
+            report: got === PROBE_BLOCKED ? null : got,
+        };
+    };
+    // 后台最近一次实际发给它的方位（lastPlaced）：-1 是直连，没有记录就不带
+    const sent = (id) => {
+        const v = id === undefined ? undefined : lastPlaced.get(id);
+        return v === undefined ? {} : { sent: v === PLACE_OFF ? null : v };
+    };
+    return {
+        spatial: spatialStatusOf({
+            enabled: settings.spatial,
+            tabs: audible.map((t) => ({ title: tabTitleOf(t.title, t.url), current: t.id === activeTab, ...seen(t), ...sent(t.id) })),
+        }),
+        head: headPageOf({ head: headAfter.state === 'streaming' && headAfter.hz ? head : headAfter, tab: current ? seen(current) : null }),
+    };
+};
+/** 页面报告与分配对不上时，隔这么久再收一遍：方位消息在路上、位置还在平滑移动，都在这段时间里落定 */
+const PROBE_SETTLE_MS = 250;
+// popup 每秒问一次：只读。发声的标签刚增减、开关刚改过的那一瞬间，方位还在送往页面的路上，
+// 这时读到的「没有收到位置」「不在分配的方位上」是过渡，不是故障；隔一小会儿再收一遍，报后一遍的结果。
+// 一直对不上的照实报出来，只是每次多等这一小会儿
+const readPageStatus = async (activeTab) => {
+    await headChain; // 刚被唤醒时，先等按设置的那次对齐跑完
+    const first = await collectPageStatus(activeTab);
+    const moving = first.spatial.tabs.some((t) => t.confirm.kind === 'no' &&
+        (t.confirm.reason === 'not-placed' || t.confirm.reason === 'elsewhere' || t.confirm.reason === 'stuck'));
+    if (!moving)
+        return first;
+    await new Promise((r) => setTimeout(r, PROBE_SETTLE_MS));
+    return collectPageStatus(activeTab);
 };
 void refreshPoseTabs();
 void syncHeadTrackingSetting();
@@ -680,10 +918,98 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
             ? Promise.resolve({ ok: false, on: false, az: 0, error: 'no-tab' })
             : handleSpatialHello(tabId);
     }
+    else if (msg.type === 'head-status' || msg.type === 'head-retry' || msg.type === 'page-status') {
+        // 只认扩展自己的页面（popup）：内容脚本所在的网页进程不该能让后台重启本机程序，也不该能让后台去读别的标签
+        if (sender.url?.startsWith(chrome.runtime.getURL('')) !== true)
+            return;
+        if (msg.type === 'page-status')
+            run = readPageStatus(typeof msg.tab === 'number' && Number.isInteger(msg.tab) ? msg.tab : null);
+        else
+            run = msg.type === 'head-retry' ? retryHead(msg.auto === true) : readHead();
+    }
     if (!run)
         return;
     run.then((res) => reply(res), (err) => reply({ ok: false, error: String(err?.message ?? err) }));
     return true; // 异步回复
+});
+/* ================= 响度心跳板 =================
+   每个建了音频图的页面经一条长连接每 100 ms 送一拍心跳。板子只在这里的内存里维护：只有一个写者，
+   条目不会被别的标签的旧读覆盖，也不写盘。推送按 BOARD_PUSH_MS 合并，只推给最近还在送心跳的页面：
+   被冻结的页面不再送心跳，也就不会有推送压在它的渲染进程里。service worker 被回收时端口断开，
+   页面下一拍重连，板子在一拍之内重新填满。 */
+const BOARD_PORT = 'lc-board'; // 与 content.ts 的 BOARD_PORT 一致
+const BOARD_TTL_MS = 5000;
+const BOARD_LIVE_MS = 2000;
+const BOARD_PUSH_MS = 200;
+const board = new Map();
+const boardPorts = new Map(); // 端口 -> 最近一拍心跳的时间
+let boardTimer = null;
+const boardSnapshot = (now) => {
+    const out = {};
+    for (const [id, slot] of board) {
+        if (now - slot.seen > BOARD_TTL_MS)
+            board.delete(id);
+        else
+            out[id] = slot.entry;
+    }
+    return out;
+};
+const pushBoard = () => {
+    const now = Date.now();
+    const snap = boardSnapshot(now);
+    for (const [port, last] of boardPorts) {
+        if (now - last > BOARD_LIVE_MS)
+            continue;
+        try {
+            port.postMessage({ board: snap });
+        }
+        catch {
+            boardPorts.delete(port);
+        }
+    }
+    if (boardPorts.size === 0 && boardTimer !== null) {
+        clearInterval(boardTimer);
+        boardTimer = null;
+    }
+};
+const beatEntry = (m) => {
+    if (m === null || typeof m !== 'object' || !('entry' in m))
+        return null;
+    const e = m.entry;
+    if (e === null || typeof e !== 'object' || !('id' in e) || !('db' in e) || !('ts' in e))
+        return null;
+    const { id, db, ts } = e;
+    if (typeof id !== 'string' || typeof db !== 'number' || typeof ts !== 'number')
+        return null;
+    const playing = 'playing' in e && typeof e.playing === 'number' ? e.playing : undefined;
+    return { id, db, ts, ...(playing !== undefined ? { playing } : {}) };
+};
+chrome.runtime.onConnect.addListener((port) => {
+    if (port.name !== BOARD_PORT)
+        return;
+    boardPorts.set(port, Date.now());
+    if (boardTimer === null)
+        boardTimer = setInterval(pushBoard, BOARD_PUSH_MS);
+    port.onMessage.addListener((m) => {
+        const entry = beatEntry(m);
+        if (!entry)
+            return;
+        const now = Date.now();
+        boardPorts.set(port, now);
+        board.set(entry.id, { entry, port, seen: now });
+    });
+    port.onDisconnect.addListener(() => {
+        boardPorts.delete(port);
+        for (const [id, slot] of board)
+            if (slot.port === port)
+                board.delete(id);
+    });
+    try {
+        port.postMessage({ board: boardSnapshot(Date.now()) });
+    }
+    catch {
+        boardPorts.delete(port);
+    }
 });
 chrome.runtime.onInstalled.addListener((details) => {
     void (async () => {
@@ -693,6 +1019,11 @@ chrome.runtime.onInstalled.addListener((details) => {
             }
             catch { /* sync 不可用时退回默认值 */ }
         }
+        // 旧版把心跳板写在 storage.local 里，现在只在内存里：删掉磁盘上留下的那一份
+        try {
+            await chrome.storage.local.remove('lc:board');
+        }
+        catch { /* 没有就算了 */ }
         await syncPatchScript();
         await refreshIcons();
     })().catch(() => undefined);
@@ -705,7 +1036,8 @@ chrome.storage.onChanged.addListener((changes, area) => {
         scheduleIcons();
         void syncSpatial();
         // 头部追踪：打开才连 host；关掉立刻断开并让所有页面把 listener 复位
-        setHeadTracking(parseSettings(changes[SETTINGS_KEY]?.newValue).headTracking);
+        const change = changes[SETTINGS_KEY];
+        applyHeadTrackingChange(parseSettings(change?.oldValue).headTracking, parseSettings(change?.newValue).headTracking);
     }
     if (area === 'session' && PAUSE_KEY in changes)
         scheduleIcons();

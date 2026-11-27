@@ -72,6 +72,76 @@ const poseBasis = (raw: unknown): PoseBasis | null => {
   };
 };
 
+/** 给用户看的诊断文本（lastError、host 的 error）最多留这么多字符 */
+const HEAD_DIAG_MAX = 200;
+/** 最近这么久内有姿态帧才算「在工作」 */
+const HEAD_FRESH_MS = 3000;
+/** 端口刚打开、还没有任何帧时，先当作「正在连接」的时长：Chrome 报 host 起不来通常在这之内 */
+const HEAD_CONNECT_GRACE_MS = 1500;
+
+const HEAD_SOURCES: readonly HeadSource[] = ['motion', 'sim'];
+const HEAD_AUTHS: readonly HeadAuth[] = ['authorized', 'denied', 'restricted', 'notDetermined', 'notRequired', 'unknown'];
+
+/** 诊断文本压成一行并限长（按码点数，不把代理对切成两半）；确实截掉了内容才以省略号结尾 */
+const clampDiag = (text: string): string => {
+  const flat = text.replace(/\s+/g, ' ').trim();
+  const chars = Array.from(flat);
+  return chars.length <= HEAD_DIAG_MAX ? flat : `${chars.slice(0, HEAD_DIAG_MAX - 1).join('')}…`;
+};
+
+/** Chrome 在 host 清单找不到、读不出来或指向的程序不存在时给的 lastError 原文 */
+const NM_NOT_FOUND = 'Specified native messaging host not found.';
+/** Chrome 在清单的 allowed_origins 里没有这个扩展时给的 lastError 原文 */
+const NM_FORBIDDEN = 'Access to the specified native messaging host is forbidden.';
+
+/**
+ * host 的状态帧 {"type":"status","v":1,source,auth,available,headphones,error} -> HostStatus。
+ * 版本不是 1、缺字段、取值不在约定范围内，或者带着姿态帧才有的 q 时返回 null（整帧忽略）；不认识的多余字段不看。
+ */
+const parseHostStatus = (raw: unknown): HostStatus | null => {
+  if (typeof raw !== 'object' || raw === null) return null;
+  const m = raw as Record<string, unknown>;
+  if (m.type !== 'status' || m.v !== 1 || 'q' in m) return null;
+  const source = HEAD_SOURCES.find((s) => s === m.source);
+  const auth = HEAD_AUTHS.find((a) => a === m.auth);
+  if (source === undefined || auth === undefined) return null;
+  const { available, headphones, error } = m;
+  if (typeof available !== 'boolean') return null;
+  if (headphones !== null && typeof headphones !== 'boolean') return null;
+  if (error !== null && typeof error !== 'string') return null;
+  return { source, auth, available, headphones, error: error === null ? null : clampDiag(error) || null };
+};
+
+/**
+ * 观察到的事实 -> 头部追踪状态。端口打开只说明 host 进程起来了：
+ * 只有最近真的收到姿态帧才算 streaming，其余情况照实报卡在哪一步。
+ */
+const headStatusOf = (o: HeadObservation): HeadStatus => {
+  if (!o.enabled) return { state: 'off' };
+  if (o.mac === false) return { state: 'unsupported' };
+  if (!o.connected) {
+    if (o.failure === null) return { state: 'connecting' };
+    // 只认 Chrome 的这两句原文（拿没整理过的原文比）；别的断开原因一律算「没有正常启动」，原文留给用户看
+    const state: HeadState = o.failure === NM_NOT_FOUND ? 'no-host'
+      : o.failure === NM_FORBIDDEN ? 'forbidden' : 'host-failed';
+    const shown = clampDiag(o.failure);
+    return shown ? { state, error: shown } : { state };
+  }
+  const h = o.host;
+  const source = h ? { source: h.source } : {};
+  // host 报过的错误跟着状态一起带上，不管现在算哪一种状态
+  const error = h?.error ? { error: h.error } : {};
+  if (o.poseAgeMs !== null && o.poseAgeMs <= HEAD_FRESH_MS) return { state: 'streaming', hz: o.hz, ...source, ...error };
+  // 端口刚打开、第一帧姿态还没到：先不下「没有数据」的结论
+  const idle: HeadState = o.poseAgeMs === null && o.connectedMs < HEAD_CONNECT_GRACE_MS ? 'connecting' : 'waiting';
+  if (!h) return { state: idle };
+  const state: HeadState = !h.available ? 'unavailable'
+    : h.auth === 'denied' || h.auth === 'restricted' ? 'unauthorized'
+    : h.auth === 'notDetermined' ? 'needs-auth'
+    : h.headphones === false ? 'no-headphones' : idle;
+  return { state, ...source, ...error };
+};
+
 /**
  * 同时可听的声音有几路 -> 每路的水平方位角（度，0 是正前，负值在左）。
  * 调用方按标签 index 排序后传进来，所以同一组标签每次算出的方位一致。
@@ -95,6 +165,181 @@ const spatialAzimuths = (n: number): number[] => {
     out.push(Number((-SPATIAL_MAX_AZ + (2 * SPATIAL_MAX_AZ * i) / (count - 1)).toFixed(1)));
   }
   return out;
+};
+
+/* ---------- 弹窗里的工作状态：页面报告的校验、判定和文字 ----------
+   「后台给标签发过方位」不等于「页面里的声音真的被放到了那里」，所以每个结论都要页面一侧的报告来确认。
+   这里只有纯函数：输入是观察到的事实，输出是状态和给人看的一句话。 */
+
+/** 页面里声像节点的实际方位与分配的方位相差这么多度以内算一致（位置是平滑推过去的，过渡只有零点几秒） */
+const SPATIAL_AZ_TOLERANCE = 5;
+/** 后台在收姿态时，页面最近这么久内收到过一帧才算「收到了」 */
+const HEAD_PAGE_FRESH_MS = 2000;
+/** 听者朝向与最近一帧姿态要求的朝向相差这么多度以内算跟上了（快速转头时一帧之内就能差出十几度） */
+const HEAD_TURN_TOLERANCE = 20;
+/** 弹窗里列出的标签标题最多留这么多字符：版面上只显示一行，其余截掉，鼠标悬停时看这一份 */
+const TAB_TITLE_MAX = 200;
+/** 页面收到的方位与分配的方位是同一个数发过去的，只留浮点误差的余量 */
+const SPATIAL_AZ_EXACT = 0.05;
+
+const isCount = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 0;
+
+/**
+ * 页面交回来的东西 -> PageReport。页面脚本改得了它，所以逐个字段按类型校验，再核对几条页面一侧必然成立的关系
+ * （在出声的不比接上的多、没有音频图就没有节点和媒体、没有节点就没有方位、没收到过姿态就没有帧龄和朝向误差）；
+ * 有一项不对就整份不认（返回 null，调用方当作页面没有回答）。不认识的多余字段不看。
+ * 形状和关系都对的报告仍然只是页面的自述：页面脚本能伪造它自己那一条确认，影响只在那个标签。
+ */
+const parsePageReport = (raw: unknown): PageReport | null => {
+  if (typeof raw !== 'object' || raw === null) return null;
+  const m = raw as Record<string, unknown>;
+  const { graph, running, media, playing, bypass, on, panner, az, at, poseFrames, poseAgeMs, turnErr } = m;
+  if (typeof graph !== 'boolean' || typeof running !== 'boolean' || typeof on !== 'boolean' || typeof panner !== 'boolean') return null;
+  if (!isCount(media) || !isCount(playing) || !isCount(bypass) || !isCount(poseFrames) || !isFiniteNumber(az)) return null;
+  if (at !== null && !isFiniteNumber(at)) return null;
+  if (poseAgeMs !== null && !(isFiniteNumber(poseAgeMs) && poseAgeMs >= 0)) return null;
+  if (turnErr !== null && !(isFiniteNumber(turnErr) && turnErr >= 0)) return null;
+  if (playing > media) return null;
+  if (!graph && (running || panner || media > 0 || turnErr !== null)) return null;
+  if (!panner && at !== null) return null;
+  if (poseFrames === 0 && (poseAgeMs !== null || turnErr !== null)) return null;
+  return { graph, running, media, playing, bypass, on, panner, az, at, poseFrames, poseAgeMs, turnErr };
+};
+
+/**
+ * 分配给一个标签的方位（null 表示不定位、直连）和它的页面报告 -> 确认结果。
+ * 只有页面报出来的每一项都与分配一致才是 ok；没有报告是 no-answer，不猜。
+ */
+const spatialConfirmOf = (az: number | null, report: PageReport | null): SpatialConfirm => {
+  if (!report) return { kind: 'no-answer' };
+  const where = report.at === null ? {} : { at: report.at };
+  // 本该直连：页面里声像节点还在，就是还停在以前的位置上（只收到过「开」、还没有建节点的页面，声音没有被定位）
+  if (az === null) return report.panner ? { kind: 'no', reason: 'stuck', ...where } : { kind: 'ok' };
+  if (!report.graph) return { kind: 'no', reason: 'no-graph' };
+  if (report.media < 1) return { kind: 'no', reason: 'no-media' };
+  if (!report.running) return { kind: 'no', reason: 'suspended' };
+  if (!report.on || !report.panner) return { kind: 'no', reason: 'not-placed' };
+  // 页面收到的方位要正是分配的那个数；声像节点实际所在的方位是平滑推过去的，留几度余量
+  if (report.at === null || Math.abs(report.az - az) > SPATIAL_AZ_EXACT || Math.abs(report.at - az) > SPATIAL_AZ_TOLERANCE) {
+    return { kind: 'no', reason: 'elsewhere', ...where };
+  }
+  // 有声音没有经过扩展：那一部分不分左右，不能说已生效
+  if (report.bypass > 0) return { kind: 'no', reason: 'bypass' };
+  if (report.playing < 1) return { kind: 'no', reason: 'idle' };
+  return { kind: 'ok' };
+};
+
+/**
+ * 观察到的事实 -> 空间音频的工作状态。tabs 是按分配顺序排好的发声标签（后台用同一份顺序分配方位）。
+ * 两个以上同时发声才定位；只有一个时它保持直连，开关关着时全部直连。
+ * 定位时每个标签对照的是后台最近一次实际发给它的方位（sent）：标签被拖动换了位置时，后台不重新分配，
+ * 页面停在原来分到的方位上是对的。后台没有记录时（service worker 刚被回收）按当前顺序算，也就是下一次分配会发的值。
+ */
+const spatialStatusOf = (o: SpatialObservation): SpatialStatus => {
+  const count = o.tabs.length;
+  const state: SpatialMode = !o.enabled ? 'off' : count === 0 ? 'silent' : count === 1 ? 'single' : 'active';
+  const azimuths = state === 'active' ? spatialAzimuths(count) : [];
+  const tabs = o.tabs.map((t, i): SpatialTabStatus => {
+    const az = state !== 'active' ? null : t.sent !== undefined ? t.sent : azimuths[i] ?? 0;
+    return { title: t.title, current: t.current, web: t.web, az, confirm: spatialConfirmOf(az, t.report) };
+  });
+  return { state, count, confirmed: tabs.filter((t) => t.confirm.kind === 'ok').length, tabs };
+};
+
+/**
+ * 后台的头部追踪状态和当前标签的页面报告 -> 当前标签有没有在用姿态更新听者朝向。
+ * 后台此刻没有在收姿态时不看页面（卡在哪一步由状态行说）；在收的时候，页面报告里每一项都对才是 following。
+ */
+const headPageOf = (o: HeadPageObservation): HeadPageStatus => {
+  if (o.head.state === 'off') return { state: 'off' };
+  if (o.head.state !== 'streaming' || !o.head.hz) return { state: 'idle' };
+  if (!o.tab) return { state: 'no-tab' };
+  const r = o.tab.report;
+  if (!r) return { state: 'no-answer', web: o.tab.web };
+  if (r.poseAgeMs === null || r.poseAgeMs > HEAD_PAGE_FRESH_MS) return { state: 'not-received' };
+  if (!r.graph || r.media < 1) return { state: 'no-audio' };
+  if (!r.running) return { state: 'suspended' };
+  if (r.turnErr === null || r.turnErr > HEAD_TURN_TOLERANCE) return { state: 'lagging' };
+  return { state: 'following' };
+};
+
+/** 方位角 -> 人读的说法：正前、左 60°、右 30°；null（不定位）是居中 */
+const azLabel = (az: number | null): string => {
+  if (az === null) return '居中';
+  const deg = Math.round(Math.abs(az) * 10) / 10;
+  return deg === 0 ? '正前' : `${az < 0 ? '左' : '右'} ${deg}°`;
+};
+
+/** 空间音频短状态。✓ 只给所有发声页面都确认的多标签定位；复位异常和未知照实保留。 */
+const spatialLineOf = (s: SpatialStatus): StatusLine => {
+  const failed = s.tabs.some((t) => t.confirm.kind === 'no');
+  const unknown = s.tabs.some((t) => t.confirm.kind === 'no-answer' && t.web);
+  if (s.state === 'off' || s.state === 'single') {
+    if (failed) return { text: '复位异常 !', tone: 'bad' };
+    if (unknown) return { text: '复位待确认 ?', tone: 'bad' };
+    return { text: s.state === 'off' ? '已关闭' : '单标签 · 居中', tone: '' };
+  }
+  if (s.state === 'silent') return { text: '无声音', tone: '' };
+  if (s.confirmed === s.count) return { text: '空间音频 ✓', tone: 'ok' };
+  if (s.confirmed > 0) return { text: `部分生效 ${s.confirmed}/${s.count} ${failed ? '!' : '?'}`, tone: 'bad' };
+  return { text: failed ? '未生效 !' : '待确认 ?', tone: 'bad' };
+};
+
+/** 活动声场和单标签都显示卡片；关闭时只显示复位异常或未回答的网页。 */
+const spatialRowsOf = (s: SpatialStatus): SpatialTabStatus[] =>
+  s.state === 'active' || s.state === 'single' ? s.tabs
+    : s.tabs.filter((t) => t.confirm.kind === 'no' || (t.confirm.kind === 'no-answer' && t.web));
+
+const SPATIAL_MISS_TEXT: Record<Exclude<SpatialMiss, 'elsewhere' | 'stuck'>, string> = {
+  'no-graph': '扩展还没有接上这个页面的声音（内嵌或跨站的播放器接不上）',
+  'no-media': '这个页面里没有扩展接得上的播放器',
+  suspended: '浏览器把这个页面的声音挂起了，点一下那个页面',
+  'not-placed': '页面没有收到位置，刷新这个页面',
+  bypass: '这个页面有声音没有经过扩展（跨站的播放器接不上），那一部分不分左右',
+  idle: '扩展接上的播放器现在没有在播；刚暂停的标签浏览器还会算作发声几秒',
+};
+
+/** 一个发声标签的页面确认 -> 列表里它下面的那一句。没有确认的不写成已生效 */
+const spatialConfirmLine = (t: SpatialTabStatus): StatusLine => {
+  const c = t.confirm;
+  if (c.kind === 'ok') return { text: '页面确认已生效', tone: 'ok' };
+  if (c.kind === 'no-answer') {
+    return { text: t.web ? '页面没有回答，无法确认。刷新这个页面再看' : '扩展进不去这类页面，无法确认', tone: 'bad' };
+  }
+  if (c.reason === 'stuck') {
+    return { text: `没有回到居中：页面还停在${c.at === undefined ? '原来的位置' : azLabel(c.at)}，刷新这个页面`, tone: 'bad' };
+  }
+  if (c.reason === 'elsewhere') {
+    return { text: `没有生效：页面里的位置${c.at === undefined ? '还没有到位' : `是${azLabel(c.at)}，和分配的不一样`}`, tone: 'bad' };
+  }
+  return { text: `没有生效：${SPATIAL_MISS_TEXT[c.reason]}`, tone: 'bad' };
+};
+
+/** 头部追踪在当前标签里的确认 -> 状态行下面的那一句；后台没有在收姿态时不另起一行（null） */
+const headPageLine = (s: HeadPageStatus): StatusLine | null => {
+  switch (s.state) {
+    case 'off': return { text: '未启用，声音位置固定，不随转头变化', tone: '' };
+    case 'idle': return null;
+    case 'no-tab': return { text: '没有找到当前标签，无法确认转头有没有用上', tone: 'bad' };
+    case 'no-answer':
+      return {
+        text: s.web === false ? '扩展进不去当前这类页面，无法确认转头有没有用上'
+          : '当前标签没有回答，无法确认转头有没有用上。刷新这个页面再看',
+        tone: 'bad',
+      };
+    case 'not-received': return { text: '后台在收转头数据，当前标签却没有收到。刷新这个页面', tone: 'bad' };
+    case 'no-audio': return { text: '当前标签收到了转头数据，但扩展没有接上它的声音，转头听不出变化', tone: '' };
+    case 'suspended': return { text: '当前标签收到了转头数据，但浏览器把它的声音挂起了。点一下那个页面', tone: 'bad' };
+    case 'lagging': return { text: '当前标签收到了转头数据，但朝向没有跟上。刷新这个页面', tone: 'bad' };
+    case 'following': return { text: '当前标签正在跟着转头更新朝向', tone: 'ok' };
+  }
+};
+
+/** 标签的标题压成一行并限长；没有标题时用域名 */
+const tabTitleOf = (title: string | undefined, url: string | undefined): string => {
+  const flat = (title ?? '').replace(/\s+/g, ' ').trim() || hostOf(url) || '没有标题的标签';
+  const chars = Array.from(flat);
+  return chars.length <= TAB_TITLE_MAX ? flat : `${chars.slice(0, TAB_TITLE_MAX - 1).join('')}…`;
 };
 
 /** URL -> 去掉 www. 的 hostname；拿不到就是 null */

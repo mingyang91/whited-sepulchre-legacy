@@ -5,11 +5,11 @@
 //   2. 头部姿态：用 CMHeadphoneMotionManager 读 AirPods 转头姿态，打印到 stdout，
 //      或用 Chrome Native Messaging 的帧格式送给扩展。默认关闭。
 //
-// 编译（两个源文件一起编译，见 README.md「编译」一节）：
-//   swiftc -O -target arm64-apple-macosx14.0 -o probe main.swift websocket.swift \
-//     -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker Info.plist \
-//     -framework AVFoundation -framework CoreAudio -framework CoreMotion
-// 运行：./probe -h
+// 编译：./build.sh（见 README.md「构建」一节）。产物是应用包 build/WhitedSepulchreProbe.app，
+//   可执行文件在包内的 Contents/MacOS/probe，build/probe 是指向它的符号链接。
+// 运行：./build/probe -h
+//
+// 启动方式的判定、状态帧和前台授权的等待规则在 hoststatus.swift，前台授权的窗口在 authorize.swift。
 //
 // 方向约定：x 向右，y 向上，z 向后（正前是 -z）。
 //   x = d*sin(az)*cos(el)，y = d*sin(el)，z = -d*cos(az)*cos(el)
@@ -98,6 +98,18 @@ probe — macOS 空间音频试听 ＋ AirPods 头部姿态探针
 其他
   -h, --help               打印本帮助
 
+启动方式（按参数自动判定）
+  第一个参数是 chrome-extension://…：这是 Chrome 拉起 native host 时传的调用方 origin，
+      自动进入 host 模式，等价于 --no-audio --head-tracking motion --pose native --pose-rate 30。
+      origin 后面另写的选项会盖过这组默认值。别的位置出现的 origin 只被忽略。
+  没有任何参数，并且是被当作应用打开的（访达里双击，或 open build/WhitedSepulchreProbe.app）：
+      进入前台授权：开一个小窗口，请求一次「运动与健身」授权，出了结果（或等满 120 秒）
+      就显示出来，30 秒后自己退出。不常驻。
+      进程的退出码：0 已授权，10 已拒绝，11 受系统限制，12 等到期限仍没有结果。
+  没有任何参数、没有终端、父进程是 launchd，又不是被当作应用打开的（例如脚本把它完全放到
+      后台后自己退出）：不请求授权，也不出声，以退出码 2 结束。
+  其余：按上面的选项运行。在终端里不带参数运行仍然是试听。
+
 运行中按键（--no-audio 时只有 t / r / q 有用）
   1 2 3 4 5   方位切到 左60° 左30° 正前 右30° 右60°
   , .         方位角 -5 / +5 度
@@ -131,14 +143,28 @@ probe — macOS 空间音频试听 ＋ AirPods 头部姿态探针
   例：{"seq":37,"t":0.481,"q":[0.999500,0.001200,0.030100,0.004400],"yaw":3.21,"pitch":-1.04,"roll":0.42,"rate":[0.031,-1.204,0.008],"st":0.461233,"pt":0.481512,"sent":0.481515}
 
 姿态输出格式（--pose native，Chrome Native Messaging）
-  host → Chrome：每条消息 = 4 字节小端无符号长度 + 上面同样字段的 JSON（UTF-8）
-  Chrome → host：同样的帧格式，目前认三种命令
+  host → Chrome：每条消息 = 4 字节小端无符号长度 + JSON（UTF-8）。有两种帧：
+    姿态帧：上面同样的字段
+    状态帧：{"type":"status","v":1,"source":"motion","auth":"notDetermined",
+             "available":true,"headphones":null,"error":null}
+      source      motion（AirPods）| sim（合成轨迹）
+      auth        authorized | denied | restricted | notDetermined | notRequired | unknown
+      available   CMHeadphoneMotionManager.isDeviceMotionAvailable
+      headphones  耳机的运动数据通道是否连着；还不知道时是 null
+      error       取姿态时系统给的最近一次错误文本（最长 200 字符），没有就是 null
+    启动后、发出任何姿态帧之前先发一帧状态；之后只在某个字段变了时再发一帧。
+    合成源启动时的状态是 auth=notRequired、available=true、headphones=true。
+  Chrome → host：同样的帧格式，认下面几种命令
     {"cmd":"zero"}                     把当前朝向设为参考（等同按 r）
     {"cmd":"stop"}                     让本进程退出
     {"cmd":"set","yawSign":-1}         改 yaw 符号，pitchSign / rollSign 同理
-  未知命令回一条 {"type":"error","message":"..."}。Chrome 那边的清单字段、放哪个目录、
-  connectNative 怎么写，见 README.md 的「和 Chrome 对接：Native Messaging」一节，
-  模板在 native-messaging/com.whitedsepulchre.spatial_probe.json.example。
+    {"cmd":"sim-status","auth":"denied"}
+                                       只在 --sim-motion 下可用，测试用：改合成源报告的状态，
+                                       可给 auth / available / headphones / error，没给的不变。
+                                       没有授权、数据不可用或耳机断开时合成源停发姿态帧，
+                                       状态恢复后接着发
+  未知命令回一条 {"type":"error","message":"..."}。Chrome 那边的清单字段、放哪个目录，
+  见 README.md 的「和扩展对接（Native Messaging）」一节。
 
 姿态输出格式（--pose ws）
   ws://127.0.0.1:端口/ 上跑一个 WebSocket 服务端，只监听回环地址，同时连几个客户端都行。
@@ -264,11 +290,6 @@ func parseArguments(_ argv: [String]) -> Options {
     }
     while i < argv.count {
         let raw = argv[i]
-        // Chrome 启动 native host 时会把调用方 origin 作为第一个参数传进来，忽略它
-        if raw.hasPrefix("chrome-extension://") || raw.hasPrefix("extension://") {
-            i += 1
-            continue
-        }
         if !raw.hasPrefix("-") {
             warn("多出来的参数 \(raw)（用 -h 看用法）")
             exit(2)
@@ -673,9 +694,11 @@ final class PoseStream: @unchecked Sendable {
 
 /// AirPods 姿态源：只负责把 CMDeviceMotion 变成 MotionSample。构造它就等于用了 CoreMotion，
 /// 所以合成模式绝不能走到这里。
-final class HeadTracker: @unchecked Sendable {
+final class HeadTracker: NSObject, CMHeadphoneMotionManagerDelegate, @unchecked Sendable {
     private let lock = NSLock()
     private var lastError: String? = nil
+    /// 耳机的运动数据通道是否连着；还没有任何消息时为 nil
+    private var connected: Bool? = nil
     private let stream: PoseStream
     private let manager = CMHeadphoneMotionManager()
     private let queue: OperationQueue = {
@@ -687,15 +710,18 @@ final class HeadTracker: @unchecked Sendable {
 
     init(stream: PoseStream) {
         self.stream = stream
+        super.init()
+        // 连上与断开的回调跟着姿态更新走，在同一个队列上送达
+        manager.delegate = self
     }
 
     static func authorizationText() -> String {
-        switch CMHeadphoneMotionManager.authorizationStatus() {
+        switch motionAuthState() {
         case .authorized: return "已授权"
         case .denied: return "已拒绝"
         case .restricted: return "受限"
         case .notDetermined: return "尚未决定"
-        @unknown default: return "未知"
+        case .notRequired, .unknown: return "未知"
         }
     }
 
@@ -710,6 +736,10 @@ final class HeadTracker: @unchecked Sendable {
                 return
             }
             guard let motion else { return }
+            // 样本到了，上一次的错误已经过去。headphones 不在这里改：它只跟着系统的连上、断开通知走
+            self.lock.lock()
+            self.lastError = nil
+            self.lock.unlock()
             let q = motion.attitude.quaternion
             let r = motion.rotationRate
             self.stream.ingest(MotionSample(timestamp: motion.timestamp,
@@ -720,9 +750,32 @@ final class HeadTracker: @unchecked Sendable {
 
     func stop() { manager.stopDeviceMotionUpdates() }
 
+    func headphoneMotionManagerDidConnect(_ manager: CMHeadphoneMotionManager) {
+        lock.lock()
+        connected = true
+        lock.unlock()
+    }
+
+    func headphoneMotionManagerDidDisconnect(_ manager: CMHeadphoneMotionManager) {
+        lock.lock()
+        connected = false
+        lock.unlock()
+    }
+
     var errorText: String? {
         lock.lock(); defer { lock.unlock() }
         return lastError
+    }
+
+    /// 状态帧的内容。只读授权状态，不请求授权。
+    func status() -> HostStatus {
+        lock.lock()
+        let error = lastError
+        let headphones = connected
+        lock.unlock()
+        return HostStatus(source: .motion, auth: motionAuthState(),
+                          available: manager.isDeviceMotionAvailable,
+                          headphones: headphones, error: error)
     }
 }
 
@@ -760,9 +813,11 @@ final class SimMotionSource: @unchecked Sendable {
         self.timer = timer
     }
 
+    /// 返回时不会再有样本送出：正在跑的那一次 tick 先让它跑完。不能在样本队列上调用。
     func stop() {
         timer?.cancel()
         timer = nil
+        queue.sync {}
     }
 
     private func tick() {
@@ -825,7 +880,12 @@ final class PoseSink {
         guard let json = try? JSONSerialization.data(withJSONObject: object),
               let text = String(data: json, encoding: .utf8)
         else { return true }
-        return writeAll(PoseSink.nativeFrame(text))
+        return sendJSON(text)
+    }
+
+    /// 把一段已经是 JSON 的文本按 Native Messaging 的帧写出去（状态帧用）
+    func sendJSON(_ text: String) -> Bool {
+        writeAll(PoseSink.nativeFrame(text))
     }
 
     /// Chrome Native Messaging 的帧：4 字节小端长度 + UTF-8 JSON
@@ -896,9 +956,12 @@ enum HeadMode: String { case off, os, motion }
 
 final class Probe {
     let opts: Options
-    let engine = AVAudioEngine()
-    let player = AVAudioPlayerNode()
-    let env = AVAudioEnvironmentNode()
+    // 只有出声模式才建音频图。host 模式（--no-audio）从不碰这三个对象：lazy 让它们不被构造，
+    // 进程里就没有 AVAudioEngine 和 AUSpatialMixerV2，也不会因为它们加载 CoreAudio HAL、登记成蓝牙音频客户端。
+    // 第一次访问在 setUpAudio（主线程），之后样本队列上的 listener 更新拿到的是已经建好的对象。
+    lazy var engine = AVAudioEngine()
+    lazy var player = AVAudioPlayerNode()
+    lazy var env = AVAudioEnvironmentNode()
 
     let headMode: HeadMode
     var azimuth: Float
@@ -916,6 +979,13 @@ final class Probe {
     var sink: PoseSink? = nil
     var wsServer: WebSocketServer? = nil
     var commandReader: HostCommandReader? = nil
+    /// --pose native 时才有：状态帧的出口
+    var statusReporter: StatusReporter? = nil
+    /// 合成源报告的状态；只有 sim-status 命令会改它
+    var simulatedStatus = HostStatus.sim
+    var lastStatusCheck = -Double.infinity
+    /// 两次查状态之间的最短间隔（秒）
+    static let statusInterval = 0.25
     var sourceFile: AVAudioFile? = nil
     var sourceBuffer: AVAudioPCMBuffer? = nil
     var fileLooping = false
@@ -1201,6 +1271,27 @@ final class Probe {
         return opts.pose == "native"
     }
 
+    /// --pose native 时报告状态帧：启动时一帧，之后只在某个字段变了时再发。
+    /// 返回 false 表示 stdout 写不进去了，调用方该退出。
+    @discardableResult
+    func reportStatus(force: Bool = false) -> Bool {
+        guard let reporter = statusReporter else { return true }
+        let now = ProcessInfo.processInfo.systemUptime
+        if !force, now - lastStatusCheck < Probe.statusInterval { return true }
+        lastStatusCheck = now
+        let status: HostStatus
+        if opts.simMotion {
+            status = simulatedStatus
+        } else if let tracker {
+            status = tracker.status()
+        } else {
+            return true
+        }
+        if reporter.report(status) { return true }
+        note("状态帧写不出去（stdout 不可写），退出")
+        return false
+    }
+
     func handleHostCommands() {
         guard let reader = commandReader else { return }
         for message in reader.readAvailable() {
@@ -1217,6 +1308,21 @@ final class Probe {
                 if let v = message["rollSign"] as? NSNumber { rollSign = v.doubleValue < 0 ? -1 : 1 }
                 stream.updateSigns(yaw: yawSign, pitch: pitchSign, roll: rollSign)
                 stream.zero()
+            case "sim-status":
+                guard opts.simMotion else {
+                    sink?.sendRaw(["type": "error", "message": "sim-status 只在 --sim-motion 下可用"])
+                    break
+                }
+                guard let next = simStatus(simulatedStatus, applying: message) else {
+                    sink?.sendRaw(["type": "error", "message": "sim-status 的字段不合法"])
+                    break
+                }
+                simulatedStatus = next
+                // 和真实耳机一样：没有授权、数据不可用或耳机断开时没有姿态。
+                // 先停样本再报状态，先报状态再恢复样本，状态帧两侧的姿态帧都与它一致。
+                if !next.allowsPoses { sim?.stop() }
+                if !reportStatus(force: true) { shouldQuit = true }
+                if next.allowsPoses, headTrackingOn { sim?.start() }
             case "__malformed__":
                 sink?.sendRaw(["type": "error", "message": "不是合法的 JSON"])
             default:
@@ -1294,7 +1400,7 @@ final class Probe {
             case "=": elevation = fclamp(elevation + 5, -90, 90)
             case "a":
                 algoIndex = (algoIndex + 1) % algorithmTable.count
-                player.renderingAlgorithm = algorithmTable[algoIndex].value
+                if useAudio { player.renderingAlgorithm = algorithmTable[algoIndex].value }
                 note("算法 → \(algorithmTable[algoIndex].name)")
             case "s":
                 sweeping.toggle()
@@ -1386,6 +1492,8 @@ final class Probe {
         switch opts.pose {
         case "native":
             commandReader = HostCommandReader()
+            let sink = self.sink
+            statusReporter = StatusReporter { text in sink?.sendJSON(text) ?? false }
         case "ws":
             startPoseServer()
         default:
@@ -1402,6 +1510,8 @@ final class Probe {
             if opts.pose == "ws" {
                 note("WebSocket 模式：日志与状态行走 stderr，姿态帧只从 \(wsServer?.url ?? "") 发出去")
             }
+            // 状态帧先于任何姿态帧：这时姿态源还没有启动
+            if !reportStatus(force: true) { return }
             // 发送不在这里：样本一进 PoseStream 就发出去了，这个循环只管按键、状态行和退出
             setHeadTracking(true)
             enterRawMode()
@@ -1417,6 +1527,7 @@ final class Probe {
                 }
                 if gInterrupt { shouldQuit = true }
                 if noteDownstreamFailure() { break }
+                if !reportStatus() { break }
                 drawStatus()
             }
             tracker?.stop()
@@ -1431,6 +1542,8 @@ final class Probe {
         try setUpAudio()
         note("声源：\(sourceDescription)；source-mode \(opts.sourceMode)；输出类型 \(opts.outputType)")
         prepareHeadTracking()
+        // 状态帧先于任何姿态帧：这时姿态源还没有启动
+        if !reportStatus(force: true) { return }
         // 合成源不碰 CoreMotion，直接开；真实耳机仍要按 t（不在启动时触发授权）
         if opts.simMotion { setHeadTracking(true) }
         applyPosition()
@@ -1455,6 +1568,7 @@ final class Probe {
             // listener 不在这里更新：它跟着样本走（installListenerObserver），
             // 否则会被这个 100 ms 的 poll 拖成 10 Hz
             if noteDownstreamFailure() { shouldQuit = true }
+            if !reportStatus() { shouldQuit = true }
             drawStatus()
         }
 
@@ -1477,11 +1591,33 @@ final class Probe {
 
 nonisolated(unsafe) var gInterrupt = false
 
-signal(SIGINT, { _ in gInterrupt = true })
-signal(SIGTERM, { _ in gInterrupt = true })
 signal(SIGPIPE, SIG_IGN)
 
-let options = parseArguments(Array(CommandLine.arguments.dropFirst()))
+let launchArguments = Array(CommandLine.arguments.dropFirst())
+let launchContext = LaunchContext(
+    arguments: launchArguments,
+    launchServicesBundleID: ProcessInfo.processInfo.environment["__CFBundleIdentifier"],
+    ownBundleID: Bundle.main.bundleIdentifier,
+    parentPID: getppid(),
+    hasTerminal: isatty(STDIN_FILENO) == 1 || isatty(STDOUT_FILENO) == 1 || isatty(STDERR_FILENO) == 1)
+switch launchMode(launchContext) {
+case .foregroundAuthorization:
+    // 顶层代码就在主线程上，但编译器不这样认定
+    MainActor.assumeIsolated { runForegroundAuthorization() }
+case .unattended:
+    warn("没有参数、没有终端，也认不出是被当作应用打开的：不出声，直接退出。"
+         + "要请求授权就用 open 打开应用包；要试听就在终端里运行。")
+    exit(2)
+case .host, .commandLine:
+    break
+}
+
+// 这两个信号只置标志，由 Probe 的主循环读。放在前台授权之后装：
+// 那条路径没有这个循环，SIGTERM 应当按系统默认直接结束进程。
+signal(SIGINT, { _ in gInterrupt = true })
+signal(SIGTERM, { _ in gInterrupt = true })
+
+let options = parseArguments(effectiveArguments(launchArguments))
 let probe = Probe(options)
 do {
     try probe.run()

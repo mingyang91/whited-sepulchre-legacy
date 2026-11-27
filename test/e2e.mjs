@@ -1,12 +1,16 @@
 // 端到端：在 smoke 起的那个独立 Chrome 里，跑三连空格、图标三态、popup 加入/移除、种子、全屏
-import { existsSync, readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { createContext, runInContext } from 'node:vm';
 import { EXT_ID, SPACE, attachWorker, openPage, sleep } from './chrome.mjs';
 import { loadShared } from './unit.mjs';
 
 const ROOT = new URL('..', import.meta.url).pathname;
 
-export async function e2e(c, worker, check, port) {
+// hosts：临时 profile 的 NativeMessagingHosts 目录（dir）、临时工作目录（work）和模拟 host 的清单（sim）。
+// Chrome 每次连接都重新读清单，所以测试中途增删、改写这一个文件就能换成「没装」「装错」「旧版」的本机程序。
+export async function e2e(c, worker, check, port, hosts) {
   let W = worker.eval;
   const attachWorkerAgain = async () => {
     const w = await attachWorker(c);
@@ -511,14 +515,149 @@ export async function e2e(c, worker, check, port) {
     { before: gh0, after: gh1 });
 
   // —— 整条链路：native host -> Native Messaging -> service worker -> content -> main-core ——
+  // 弹窗里用户看得到的：状态行在不在、写了什么、有没有「重新检测」按钮、诊断行。
+  // 看的是有没有真的排进版面，不是 hidden 属性：样式可能把带 hidden 的元素照样显示出来
+  const headUi = () => c.eval(`(() => {
+      if (!document.getElementById('headDetails').open) document.querySelector('#headDetails > summary').click();
+      const seen = (id) => document.getElementById(id).getClientRects().length > 0;
+      const text = (id) => (seen(id) ? document.getElementById(id).textContent : '');
+      return JSON.stringify({ shown: seen('headRow'), text: text('headReason'), short: text('headState'), rate: text('headRate'), retry: seen('headRetry'), diag: text('headDiag') });
+    })()`, P).then(JSON.parse);
+  // 后台回给弹窗的状态：从弹窗页面发弹窗自己每秒发的那条消息
+  const headState = () => c.eval(`chrome.runtime.sendMessage({ type: 'head-status' })`, P);
+  const until = async (read, ok, ms = 8000) => {
+    const end = Date.now() + ms;
+    let v = await read();
+    while (!ok(v) && Date.now() < end) { await sleep(150); v = await read(); }
+    return v;
+  };
+  // 先等后台到这个状态，再等弹窗（每秒问一次）画出来。状态换了的话，弹窗上的字也得换过才算数：
+  // 上一个状态留下的那行字同样带着「重新检测」按钮，不能拿它当成新状态的显示
+  let seen = { state: 'off', text: '' };
+  const seeHead = async (state, uiOk, ms = 8000) => {
+    const st = await until(headState, (s) => s?.state === state, ms);
+    const fresh = (u) => uiOk(u) && (state === seen.state || u.text !== seen.text);
+    const ui = await until(headUi, fresh, 3000);
+    const ok = st?.state === state && fresh(ui);
+    seen = { state, text: ui.text };
+    return { st, ui, ok };
+  };
+  const shownHz = (u) => Number(/(\d+) Hz/.exec(u.rate)?.[1] ?? Number.NaN);
+  // 模拟源 40 Hz：弹窗上的数字是后台数出来的最近 1 秒帧数
+  const working = (u) => u.short.includes('✓') && !u.retry && shownHz(u) >= 20 && shownHz(u) <= 70;
+  // 卡住的状态：有「重新检测」按钮，不说工作中，并且那句话说的是这一种故障和它该做的事（says）
+  const stuck = (says) => (u) => u.shown && u.retry && says.test(u.text) && !/工作中/.test(u.text);
+  const SAYS = {
+    noHost: /没有找到本机程序.*install\.sh/,
+    forbidden: /登记里没有这个扩展.*install\.sh/,
+    failed: /没有正常启动.*install\.sh/,
+    needsAuth: /等待系统授权.*允许/,
+    denied: /没有允许.*系统设置/,
+    unavailable: /读不到耳机运动数据.*AirPods.*戴上/,
+    noPods: /没有检测到 AirPods.*戴上/,
+  };
+
+  // 本机程序每被拉起一次，就往这个文件里记一行：数的是「启动过几次」，不只是最后还剩几个进程
+  const launchLog = join(hosts.work, 'host-launches.log');
+  writeFileSync(launchLog, '');
+  const launches = () => readFileSync(launchLog, 'utf8').split('\n').filter(Boolean).length;
+  const counted = (name, run) => {
+    const p = join(hosts.work, name);
+    writeFileSync(p, `#!/bin/sh\necho "${name}" >> "${launchLog}"\n${run}\n`, { mode: 0o755 });
+    return p;
+  };
+  const simCounted = counted('sim-host.sh', `exec "${process.execPath}" "${ROOT}tools/sim-pose.mjs" "$@"`);
+  const manifest = join(hosts.dir, `${hosts.sim.name}.json`);
+  const putHost = (over = {}) => writeFileSync(manifest, JSON.stringify({ ...hosts.sim, path: simCounted, ...over }, null, 2));
+  const dropHost = () => rmSync(manifest, { force: true });
+  const clickRetry = () => c.eval(`document.getElementById('headRetry').click()`, P);
+  // 点开关，并等这次改动存完（存的时候开关是禁用的，这期间再点会被忽略）
+  const toggleHead = async () => {
+    const was = await c.eval(`document.getElementById('headTracking').checked`, P);
+    await c.eval(`document.getElementById('headTracking').click()`, P);
+    return until(() => c.eval(`(() => { const b = document.getElementById('headTracking'); return !b.disabled && b.checked !== ${was}; })()`, P), Boolean, 5000);
+  };
+  const POPUP_URL = `chrome-extension://${EXT_ID}/popup.html`;
+  // 把弹窗那个标签页换成 url：等到确实是新文档、并且加载完
+  const gotoInPopupTab = async (url) => {
+    await c.eval(`(() => { window.__wsOldDoc = true; })()`, P);
+    await c.send('Page.navigate', { url }, P);
+    return until(async () => {
+      try {
+        return await c.eval(`typeof window.__wsOldDoc === 'undefined' && document.readyState === 'complete' && location.href === ${JSON.stringify(url)}`, P);
+      } catch { return false; }   // 导航中，旧的执行环境没了
+    }, Boolean, 8000);
+  };
+  // 关掉弹窗再打开：popup.html 的初始化从头跑一遍。设置开着时，等到它打开时发的那一次询问有了回复、状态行画出来
+  const reopenPopup = async (expectRow = true) => {
+    const loaded = await gotoInPopupTab(POPUP_URL);
+    const row = expectRow ? (await until(headUi, (u) => u.shown, 5000)).shown : true;
+    return loaded && row;
+  };
+  // 经后台现有的端口给模拟 host 发命令帧（真实的 Native Messaging 往返），让它改报状态或发坏帧
+  const toHost = (frame) => W(`poseConn.port.postMessage(${JSON.stringify(frame)})`);
+  // f.test 页面里的姿态快照，直接问页面：后台被停掉的时候也读得到
+  const pageHead = () => c.eval(`JSON.stringify(window.__wsHead ? window.__wsHead() : null)`, FS).then(JSON.parse);
+  // 这个测试浏览器拉起的模拟 host 的进程号：Chrome 把调用方 origin 作为参数传给 host，
+  // 按「本仓库的 sim-pose.mjs + 这个扩展的 origin」认，别处手工启动的模拟 host 不算
+  const hostPattern = `${ROOT.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}tools/sim-pose\\.mjs.* chrome-extension://${EXT_ID}/`;
+  const hostPids = () => {
+    try {
+      return execFileSync('pgrep', ['-f', hostPattern], { encoding: 'utf8' }).split('\n').filter(Boolean).sort();
+    } catch (err) {
+      if (err.status === 1) return [];   // 一个都没有时 pgrep 以 1 退出；别的退出码是真的出错
+      throw err;
+    }
+  };
+
   const htOff = await c.eval(`document.getElementById('headTracking').checked`, P);
   const htStored = await W(`chrome.storage.sync.get('tc.settings').then((o) => parseSettings(o['tc.settings']).headTracking)`);
-  check('头部追踪默认关：popup 复选框与解析后的设置都是 false', htOff === false && htStored === false, { ui: htOff, stored: htStored });
+  const [uiOff, stOff] = [await headUi(), await headState()];
+  check('头部追踪默认关：popup 复选框与解析后的设置都是 false，不显示状态行，后台回 off',
+    htOff === false && htStored === false && !uiOff.shown && stOff?.state === 'off', { ui: htOff, stored: htStored, row: uiOff, st: stOff });
 
-  await c.eval(`document.getElementById('headTracking').click()`, P);
-  await sleep(500);
+  // 没装本机程序：清单不在。勾上开关后弹窗要说清楚卡在哪，而不是「已开启」
+  dropHost();
+  await toggleHead();
+  const noHost = await seeHead('no-host', stuck(SAYS.noHost));
   const htOn = await W(`chrome.storage.sync.get('tc.settings').then((o) => parseSettings(o['tc.settings']).headTracking)`);
   check('popup 开关：勾选头部追踪立刻写进设置（后台据此连 host）', htOn === true, { stored: htOn });
+  check('没装本机程序：弹窗写明没有找到并给出安装命令和「重新检测」按钮，不说工作中', noHost.ok, noHost);
+
+  // 清单在、但登记的是别的扩展；清单在、程序一启动就退出
+  putHost({ allowed_origins: ['chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/'] });
+  await clickRetry();
+  const forbidden = await seeHead('forbidden', stuck(SAYS.forbidden));
+  // 等这一轮的两次短重试跑完再换清单：不然排着的那次重试会先把新程序拉起来，启动次数就数不准
+  const settled = await until(() => W(`poseRetry === 2 && poseTimer === null && poseConn === null`), Boolean, 12000);
+  const dying = counted('dying-host.sh', 'exit 3');
+  putHost({ path: dying });
+  const beforeDying = launches();
+  await clickRetry();
+  const failed = await seeHead('host-failed', (u) => stuck(SAYS.failed)(u) && u.diag !== '');
+  check('本机程序登记给了别的扩展、或一启动就退出：分别报成「没有登记」和「没有正常启动」，后者带上 Chrome 给的原因',
+    forbidden.ok && settled === true && failed.ok && typeof failed.st.error === 'string' && failed.ui.diag.includes(failed.st.error),
+    { forbidden, failed });
+
+  // 断开后只有 1 秒和 5 秒两次短重试：点一次「重新检测」，本机程序一共被拉起三次，然后就不再试
+  const exhausted = await until(() => W(`poseRetry === 2 && poseTimer === null && poseConn === null`), Boolean, 12000);
+  const triedThrice = launches() - beforeDying;
+  // 这时装好本机程序：每秒的状态查询、与开关无关的设置改动都不该让后台重连
+  putHost();
+  await W(`chrome.storage.sync.get('tc.settings').then((o) => chrome.storage.sync.set({ 'tc.settings': { ...o['tc.settings'], spatial: !o['tc.settings'].spatial } }))`);
+  await W(`chrome.storage.sync.get('tc.settings').then((o) => chrome.storage.sync.set({ 'tc.settings': { ...o['tc.settings'], spatial: !o['tc.settings'].spatial } }))`);
+  await sleep(2600);   // 弹窗这段时间里至少又问了两次状态
+  const [unpolled, idleLaunches] = [await headState(), launches()];
+  // 关掉弹窗再打开：这一下让后台重连，而且只连一次
+  const reopenedIdle = await reopenPopup();
+  const live = await seeHead('streaming', working);
+  await sleep(1200);
+  const liveLaunches = launches();
+  check('一启动就退出的本机程序：点一次「重新检测」后一共只被拉起三次（立即一次，1 秒和 5 秒后各一次）',
+    exhausted === true && triedThrice === 3, { exhausted, launches: triedThrice });
+  check('两次短重试用完后装上本机程序：每秒的状态查询和无关的设置改动不会让后台重连，重新打开弹窗才连上、只连一次，弹窗显示实测帧率并注明是合成姿态',
+    unpolled?.state === 'host-failed' && idleLaunches === triedThrice && reopenedIdle && live.ok && liveLaunches === triedThrice + 1 &&
+    live.st.source === 'sim' && /合成/.test(live.ui.text), { unpolled, launches: [triedThrice, idleLaunches, liveLaunches], hz: shownHz(live.ui), live });
 
   // 让 f.test 成为活动标签：页面内的采样定时器不被后台节流
   await W(`chrome.tabs.get(${idF}).then((t) => chrome.tabs.update(t.id, { active: true }))`);
@@ -566,12 +705,449 @@ export async function e2e(c, worker, check, port) {
     latency.n >= 20 && latency.median !== null && latency.median >= 0 && latency.max !== null,
     { ...latency, intervalMs: arrival, offsetMs: Number(offset.toFixed(1)) });
 
-  await c.eval(`document.getElementById('headTracking').click()`, P);
-  await sleep(500);
-  const htBack = await head(idF);
+  // —— 状态帧：本机程序连着但没有数据时，弹窗要说出卡在哪一步。
+  // 模拟 host 按命令改报状态并停发姿态；这几种故障是真实耳机那条路才有的，所以让它按 motion 源来报 ——
+  await toHost({ cmd: 'sim-status', source: 'motion', auth: 'denied' });
+  const denied = await seeHead('unauthorized', stuck(SAYS.denied));
+
+  // 不合约定的帧：版本不对、取值不在约定内、缺字段、带着 q 的状态帧，以及不是四个有限数、缺 t、长度为零的姿态帧
+  const okStatus = { type: 'status', v: 1, source: 'sim', auth: 'notRequired', available: true, headphones: true, error: null };
+  const framesBefore = (await pageHead())?.frames;
+  for (const frame of [
+    { ...okStatus, v: 2 }, { ...okStatus, auth: 'bogus' }, { ...okStatus, available: 'yes' }, { type: 'status' },
+    { ...okStatus, q: [1, 0, 0, 0], t: 1 },
+    { q: [1, 0, 0], t: 1 }, { q: [1, 0, 0, 'x'], t: 1 }, { q: [1, 0, 0, 0] }, { q: [0, 0, 0, 0], t: 1 }, { hello: 'world' },
+  ]) await toHost({ cmd: 'sim-emit', frame });
+  await sleep(1300);
+  const [afterBad, framesAfter] = [await headState(), (await pageHead())?.frames];
+  check('坏帧被整帧忽略：状态仍是上一帧合法状态帧报的「未授权」，页面没有收到新姿态',
+    denied.ok && afterBad?.state === 'unauthorized' && typeof framesBefore === 'number' && framesAfter === framesBefore,
+    { denied, afterBad, frames: [framesBefore, framesAfter] });
+
+  await toHost({ cmd: 'sim-status', auth: 'notDetermined' });
+  const needsAuth = await seeHead('needs-auth', stuck(SAYS.needsAuth));
+  // 等待授权时关掉弹窗再打开：本机程序不能被重启（真实环境里那会打断屏幕上的系统授权弹窗）
+  const [authPids, authLaunches] = [hostPids(), launches()];
+  const reopenedAuth = await reopenPopup();
+  const stillAuth = await seeHead('needs-auth', stuck(SAYS.needsAuth));
+  await sleep(1200);
+  const [authPidsAfter, authLaunchesAfter] = [hostPids(), launches()];
+  await toHost({ cmd: 'sim-status', auth: 'authorized', headphones: false, error: '模拟的系统错误 E42' });
+  const noPods = await seeHead('no-headphones', (u) => stuck(SAYS.noPods)(u) && u.diag.includes('E42'));
+  await toHost({ cmd: 'sim-status', available: false });
+  const unavailable = await seeHead('unavailable', stuck(SAYS.unavailable));
+  check('状态帧决定弹窗说哪一步：未授权、等待授权、没有耳机（带系统给的错误）、数据不可用，各说各的故障和该做的事，都有「重新检测」，都不说工作中',
+    needsAuth.ok && noPods.ok && unavailable.ok, { needsAuth, noPods, unavailable });
+  check('等待授权时重新打开弹窗：本机程序没有被重启，状态仍是等待授权',
+    reopenedAuth && stillAuth.ok && authPids.length === 1 && JSON.stringify(authPidsAfter) === JSON.stringify(authPids) &&
+    authLaunchesAfter === authLaunches, { stillAuth, pids: [authPids, authPidsAfter], launches: [authLaunches, authLaunchesAfter] });
+
+  await toHost({ cmd: 'sim-status', source: 'sim', auth: 'notRequired', available: true, headphones: true, error: null });
+  const resumed = await seeHead('streaming', working);
+  check('本机程序重新发出姿态后，弹窗回到工作中并显示实测帧率', resumed.ok, { hz: shownHz(resumed.ui), resumed });
+
+  // 正在工作时关掉弹窗再打开：同一个本机程序继续跑，追踪不被打断
+  const [livePids, liveLaunchesBefore] = [hostPids(), launches()];
+  const reopenedLive = await reopenPopup();
+  const reopened = await seeHead('streaming', working);
+  await sleep(1200);
+  const [livePidsAfter, liveLaunchesAfter] = [hostPids(), launches()];
+  check('正在工作时重新打开弹窗：本机程序没有被重启，弹窗直接显示工作中',
+    reopenedLive && reopened.ok && livePids.length === 1 && JSON.stringify(livePidsAfter) === JSON.stringify(livePids) &&
+    liveLaunchesAfter === liveLaunchesBefore,
+    { hz: shownHz(reopened.ui), pids: [livePids, livePidsAfter], launches: [liveLaunchesBefore, liveLaunchesAfter] });
+
+  // —— 旧版 host：只发 q/t，一帧状态帧也没有 ——
+  const legacy = counted('legacy-host.sh', `exec "${process.execPath}" "${ROOT}tools/sim-pose.mjs" --legacy "$@"`);
+  // 先停掉数据：有「重新检测」按钮的状态才换得了 host
+  await toHost({ cmd: 'sim-status', source: 'motion', auth: 'authorized', headphones: false });
+  const paused = await seeHead('no-headphones', stuck(SAYS.noPods));
+  putHost({ path: legacy });
+  const legacyFrom = (await pageHead())?.frames ?? 0;
+  await clickRetry();
+  const old = await seeHead('streaming', working);
+  const legacyTo = (await until(pageHead, (h) => (h?.frames ?? 0) > legacyFrom + 10, 5000))?.frames ?? 0;
+  check('旧版 host（只有 q/t、没有状态帧）照样工作：弹窗显示实测帧率、不标成合成姿态，页面收到姿态',
+    paused.ok && old.ok && old.st.source === undefined && !/合成/.test(old.ui.text) && legacyTo > legacyFrom + 10,
+    { hz: shownHz(old.ui), old, frames: [legacyFrom, legacyTo] });
+
+  // 连着三次重新检测（弹窗按钮发的同一条消息）：旧端口各自退休，最后只剩一条连接、一个进程
+  await c.eval(`Promise.all([1, 2, 3].map(() => chrome.runtime.sendMessage({ type: 'head-retry' })))`, P);
+  const reconnected = await seeHead('streaming', working);
+  const procs = await until(async () => hostPids().length, (n) => n === 1, 6000);
+  const calm = await W(`poseFailure === null && poseTimer === null`);
+  check('连着三次重新检测：只留下一个本机程序进程，退休的旧连接没有给新连接留下失败原因或重试',
+    reconnected.ok && procs === 1 && calm === true, { hz: shownHz(reconnected.ui), procs, calm, reconnected });
+
+  // service worker 被停掉（空闲回收也是这个效果）：弹窗下一次查询把它叫醒，顶层按设置重新连上。
+  // 弹窗每秒都在问，新的 worker 可能立刻就起来了，所以不看「有没有 worker」，而是给旧的那个做个记号：
+  // 记号没了、本机程序换了进程，才说明后来这个是重新起来并重新连上的
+  await W(`(() => { globalThis.__wsOldWorker = true; })()`);
+  const pidsBeforeStop = hostPids();
+  await c.send('ServiceWorker.stopAllWorkers', {}, A.sessionId);
+  await sleep(300);
+  const wokeFrom = (await pageHead())?.frames ?? 0;
+  const woke = await seeHead('streaming', working, 10000);
+  await attachWorkerAgain();
+  const freshWorker = await W(`typeof globalThis.__wsOldWorker === 'undefined'`);
+  const wokeTo = (await until(pageHead, (h) => (h?.frames ?? 0) > wokeFrom + 5, 5000))?.frames ?? 0;
+  const pidsAfterStop = hostPids();
+  check('service worker 被停掉后，弹窗的下一次状态查询把它叫醒，后台不用点重试就按设置重新连上，页面又收到姿态',
+    freshWorker === true && woke.ok && wokeTo > wokeFrom + 5 && pidsBeforeStop.length === 1 &&
+    pidsAfterStop.length === 1 && pidsAfterStop[0] !== pidsBeforeStop[0],
+    { freshWorker, hz: shownHz(woke.ui), frames: [wokeFrom, wokeTo], pids: [pidsBeforeStop, pidsAfterStop], woke });
+
+  // 读设置被拒绝（storage 暂时不可用）：同步与重试都不留下未捕获的 promise，开关保持上一次读到的值
+  const refused = await W(`(async () => {
+      const real = chrome.storage.sync.get;
+      let unhandled = 0;
+      const count = () => { unhandled++; };
+      addEventListener('unhandledrejection', count);
+      chrome.storage.sync.get = () => Promise.reject(new Error('模拟：读设置失败'));
+      try {
+        const stubbed = await getSettings().then(() => false, () => true);
+        await syncHeadTrackingSetting();
+        const st = await retryHead(false);
+        await new Promise((r) => setTimeout(r, 100));
+        return { stubbed, unhandled, state: st.state };
+      } finally {
+        chrome.storage.sync.get = real;
+        removeEventListener('unhandledrejection', count);
+      }
+    })()`);
+  const afterRefused = await seeHead('streaming', working);
+  check('读设置被拒绝时：没有未捕获的 promise，头部追踪按上一次读到的开关继续工作',
+    refused.stubbed === true && refused.unhandled === 0 && refused.state !== 'off' && afterRefused.ok, { refused, afterRefused });
+
+  // 后台被停掉之后从别处关掉开关。先把弹窗换成扩展里一个不轮询的页面，再从那里写设置：
+  // 新起来的后台不管是先按旧设置连上、再收到关闭，还是直接被这次关闭叫醒，页面都得复位
+  const turned = await until(pageHead, (h) => Array.isArray(h?.forward) && Math.abs(h.forward[0]) > 0.05, 6000);
+  const quiet = await gotoInPopupTab(`chrome-extension://${EXT_ID}/manifest.json`);
+  await W(`(() => { globalThis.__wsOldWorker = true; })()`);
+  await c.send('ServiceWorker.stopAllWorkers', {}, A.sessionId);
+  // 把空间音频开关一起改成另一个值：后面重新打开的弹窗要显示这个值，才说明它填的是读到的设置而不是页面的初值
+  const spatialFlip = await c.eval(`chrome.storage.sync.get('tc.settings').then(async (o) => {
+      const next = { ...o['tc.settings'], headTracking: false, spatial: !o['tc.settings'].spatial };
+      await chrome.storage.sync.set({ 'tc.settings': next });
+      return next.spatial;
+    })`, P);
+  const coldReset = await until(pageHead, (h) => h?.q === null && nearVec(h.forward, [0, 0, -1]), 6000);
+  await attachWorkerAgain();
+  const coldWorker = await W(`typeof globalThis.__wsOldWorker === 'undefined'`);
+  const coldProcs = await until(async () => hostPids().length, (n) => n === 0, 6000);
+  const reopenedOff = await reopenPopup(false);
+  const coldForm = await until(() => c.eval(`JSON.stringify({ head: document.getElementById('headTracking').checked, spatial: document.getElementById('spatial').checked })`, P).then(JSON.parse),
+    (f) => f.spatial === spatialFlip, 3000);
+  const coldUi = await headUi();
+  await W(`chrome.storage.sync.get('tc.settings').then((o) => chrome.storage.sync.set({ 'tc.settings': { ...o['tc.settings'], spatial: ${!spatialFlip} } }))`);
+  check('后台被停掉后从别处关掉开关：新起来的后台让页面的 listener 复位、本机程序结束，重新打开的弹窗按读到的设置显示开关是关的、没有状态行',
+    quiet && coldWorker === true && reopenedOff && Array.isArray(turned?.forward) && Math.abs(turned.forward[0]) > 0.05 && coldReset?.q === null &&
+    nearVec(coldReset.forward, [0, 0, -1]) && nearVec(coldReset.up, [0, 1, 0]) && coldProcs === 0 &&
+    coldForm.spatial === spatialFlip && coldForm.head === false && !coldUi.shown,
+    { before: turned?.forward, after: coldReset?.forward, coldWorker, procs: coldProcs, form: coldForm, ui: coldUi });
+
+  // 后台以为开关是关着的（刚被「关掉」这个事件叫醒时就是这样），页面却还停在以前的朝向上：
+  // 这一次关闭也要让页面复位。这里直接把这次变动交给后台处理设置变动的那个函数
+  await poseMsg(idF, [half, 0, half, 0], 9);
+  const staleTurn = await until(pageHead, (h) => nearVec(h?.forward, [-1, 0, 0]), 4000);
+  await W(`(() => { applyHeadTrackingChange(true, false); })()`);
+  const staleReset = await until(pageHead, (h) => h?.q === null && nearVec(h.forward, [0, 0, -1]), 4000);
+  check('后台本来就没在连时收到「关掉」：页面仍被复位到正前方',
+    nearVec(staleTurn?.forward, [-1, 0, 0]) && staleReset?.q === null && nearVec(staleReset.forward, [0, 0, -1]),
+    { before: staleTurn?.forward, after: staleReset?.forward });
+
+  putHost();   // 清单还原成模拟 host
+  await toggleHead();
+  const backOn = await seeHead('streaming', working);
+
+  // 关掉开关时，后台有一次更早开始的读设置还悬在半路：关闭当场生效，不排在那次读取后面；
+  // 那次读取随后带着过时的「开着」回来，也不能把它重新打开
+  const staleSettings = await W(`chrome.storage.sync.get('tc.settings').then((o) => o['tc.settings'])`);
+  let held = null;
+  let afterRelease = null;
+  // 只悬住接下来的这一次读取（头部追踪对齐设置的那一次），别的读取照常
+  await W(`(() => {
+      const real = chrome.storage.sync.get;
+      globalThis.__realGet = real;
+      globalThis.__heldGet = null;
+      chrome.storage.sync.get = (...args) => {
+        if (globalThis.__heldGet !== null) return real.apply(chrome.storage.sync, args);
+        return new Promise((resolve) => { globalThis.__heldGet = resolve; });
+      };
+      globalThis.__heldSync = syncHeadTrackingSetting();
+    })()`);
+  try {
+    const reading = await until(() => W(`globalThis.__heldGet !== null`), Boolean, 3000);
+    await toggleHead();
+    const stopped = await until(pageHead, (h) => h?.q === null && nearVec(h.forward, [0, 0, -1]), 5000);
+    const procsHeld = await until(async () => hostPids().length, (n) => n === 0, 6000);
+    held = { head: stopped, procs: procsHeld, reading,
+      bg: await W(`({ on: poseEnabled, conn: poseConn !== null, timer: poseTimer !== null, failure: poseFailure, pose: latestPose !== null })`) };
+    // 放行那次读取，给它过时的「开着」，等对齐设置的那一步跑完
+    await W(`(async () => { globalThis.__heldGet({ 'tc.settings': ${JSON.stringify(staleSettings)} }); await globalThis.__heldSync; })()`);
+    afterRelease = await W(`({ on: poseEnabled, conn: poseConn !== null, timer: poseTimer !== null })`);
+  } finally {
+    await W(`(() => {
+        chrome.storage.sync.get = globalThis.__realGet;
+        delete globalThis.__realGet;
+        delete globalThis.__heldGet;
+        delete globalThis.__heldSync;
+      })()`);
+  }
+  const htBack = held?.head;
   const htStoredOff = await W(`chrome.storage.sync.get('tc.settings').then((o) => parseSettings(o['tc.settings']).headTracking)`);
   check('关掉头部追踪：设置回 false，后台广播 q:null，listener 复位',
-    htStoredOff === false && Boolean(htBack) && htBack.q === null &&
+    backOn.ok && staleSettings?.headTracking === true && htStoredOff === false && Boolean(htBack) && htBack.q === null &&
     nearVec(htBack.forward, [0, 0, -1]) && nearVec(htBack.up, [0, 1, 0]),
     { stored: htStoredOff, head: htBack });
+  const [uiGone, stGone] = [await until(headUi, (u) => !u.shown, 3000), await headState()];
+  check('关掉头部追踪时后台还有一次读设置悬着：关闭当场生效，状态行消失，连接、失败原因和最近一帧姿态都清掉，本机程序进程结束；那次读取带着过时的值回来也不会重新连上',
+    held?.reading === true && !held.bg.on && !held.bg.conn && !held.bg.timer && held.bg.failure === null && !held.bg.pose && held.procs === 0 &&
+    afterRelease?.on === false && !afterRelease.conn && !afterRelease.timer && !uiGone.shown && stGone?.state === 'off' && hostPids().length === 0,
+    { held: held?.bg, procs: held?.procs, afterRelease, ui: uiGone, st: stGone });
+
+  // 本机程序一启动就退出时勾上开关：设置变动和弹窗各自都会让后台去连，合起来仍只拉起三次（立即一次，两次短重试）
+  putHost({ path: dying });
+  const beforeToggle = launches();
+  await toggleHead();
+  const toggledFail = await seeHead('host-failed', stuck(SAYS.failed));
+  const spent = await until(() => W(`poseRetry === 2 && poseTimer === null && poseConn === null`), Boolean, 12000);
+  await sleep(1200);
+  const toggleLaunches = launches() - beforeToggle;
+  check('勾一次开关、本机程序起不来：一共只拉起三次，弹窗打开时的那一次询问没有多连',
+    toggledFail.ok && spent === true && toggleLaunches === 3, { toggledFail, spent, launches: toggleLaunches });
+  await toggleHead();
+
+  // 连不上、正排着重试的时候关掉：重试取消，之后不再去连，也不留下上一次的失败原因
+  dropHost();
+  await toggleHead();
+  const pending = await seeHead('no-host', stuck(SAYS.noHost));
+  await toggleHead();
+  await sleep(1500);   // 原本排在 1 秒后的那次重试已经过点
+  const [uiQuit, stQuit] = [await headUi(), await headState()];
+  const bgQuit = await W(`({ conn: poseConn !== null, timer: poseTimer !== null, failure: poseFailure })`);
+  putHost({ path: hosts.sim.path });   // 清单还原成 smoke 启动时的样子
+  check('连不上、正排着重试时关掉开关：重试被取消，后台回 off，状态行消失',
+    pending.ok && !uiQuit.shown && stQuit?.state === 'off' && !bgQuit.conn && !bgQuit.timer && bgQuit.failure === null,
+    { ui: uiQuit, st: stQuit, bg: bgQuit });
+
+  /* ---------- 弹窗里的工作状态：空间音频那一行、逐个列出的标签、头部追踪在当前标签里的确认 ---------- */
+  // 弹窗里用户看得到的（排进版面的才算）
+  const pageUi = () => c.eval(`(() => {
+      for (const id of ['spatialDetails', 'headDetails']) {
+        if (!document.getElementById(id).open) document.querySelector('#' + id + ' > summary').click();
+      }
+      const seen = (el) => el.getClientRects().length > 0;
+      const line = (id) => { const el = document.getElementById(id); return seen(el) ? el.textContent : ''; };
+      const list = document.getElementById('spatialTabs');
+      return JSON.stringify({
+        spatial: line('spatialState'),
+        ok: document.getElementById('spatialState').classList.contains('ok'),
+        rows: seen(list) ? [...list.querySelectorAll('li')].map((li, i) => {
+          const card = li.querySelector('.soundCard');
+          const diag = document.querySelectorAll('#spatialDiag li')[i];
+          const box = card.getBoundingClientRect();
+          return { az: card.title.split(' · ')[1], title: li.querySelector('.tabTitle').textContent,
+            here: card.classList.contains('current'), note: seen(diag) ? diag.querySelector('.note').textContent : '',
+            mark: card.querySelector('.tabMark').textContent, x: box.x, width: box.width,
+            ok: card.classList.contains('ok') }; }) : [],
+        headRow: seen(document.getElementById('headRow')),
+        headPage: line('headPage') });
+    })()`, P).then(JSON.parse);
+  // 后台回给弹窗的那一份：从弹窗页面发弹窗自己每秒发的那条消息
+  const pageStatus = (tab) => c.eval(`chrome.runtime.sendMessage({ type: 'page-status', tab: ${tab} })`, P);
+  // 页面的自述，后台读的就是它
+  const report = (id) => W(`chrome.scripting.executeScript({ target: { tabId: ${id} }, world: 'MAIN',
+      func: () => (typeof window.__wsReport === 'function' ? window.__wsReport() : null) })
+    .then((fs) => fs[0]?.result ?? null)`);
+  const labels = (n) => [...shared.spatialAzimuths(n)].map((az) => shared.azLabel(az));
+
+  await reopenPopup(false);
+  const defaults = await c.eval(`({ closed: [...document.querySelectorAll('details')].every((d) => !d.open),
+    sampleHidden: !document.getElementById('headPage').checkVisibility() })`, P);
+  check('弹窗默认收起两组详情与当前页诊断样本', defaults.closed && defaults.sampleHidden, defaults);
+  await c.send('Emulation.setDeviceMetricsOverride', { width: 314, height: 600, deviceScaleFactor: 1, mobile: false }, P);
+  await setSpatialSetting(true);
+  // 把一个标签放到弹窗所在的窗口并设为当前标签（弹窗本身是同一窗口里不活动的标签页）
+  const popupWin = await c.eval(`chrome.windows.getCurrent().then((w) => w.id)`, P);
+  const toFront = (id) => W(`(async () => {
+      const t = await chrome.tabs.get(${id});
+      if (t.windowId !== ${popupWin}) await chrome.tabs.move(${id}, { windowId: ${popupWin}, index: -1 });
+      await chrome.tabs.update(${id}, { active: true });
+    })()`);
+  await toFront(idF);
+
+  // 全部停掉：没有标签在发声
+  await W(`chrome.tabs.query({}).then((ts) => pauseTabs(ts.map((t) => t.id).filter((id) => id !== undefined)))`);
+  const nobody = await until(audibleIds, (ids) => ids.length === 0, 10000);
+  const uiSilent = await until(pageUi, (u) => /无声音/.test(u.spatial), 4000);
+  check('弹窗·无声音：短状态，无卡片，不显示成功',
+    nobody.length === 0 && /无声音/.test(uiSilent.spatial) && uiSilent.rows.length === 0 && !uiSilent.ok,
+    { audible: nobody, ui: uiSilent });
+
+  // 只放 F 一个
+  await c.eval(`document.getElementById('a').play().then(() => true)`, FS);
+  const solo = await until(audibleIds, (ids) => ids.length === 1 && ids[0] === idF, 8000);
+  const uiSingle = await until(pageUi, (u) => /居中/.test(u.spatial), 4000);
+  const [stSingle, pageSingle] = [await pageStatus(idF), brief(await spatial(idF))];
+  check('弹窗·单标签：居中卡片、不宣称多标签定位成功；页面确实直连',
+    same(solo, [idF]) && /居中/.test(uiSingle.spatial) && uiSingle.rows.length === 1 && !uiSingle.ok &&
+    uiSingle.rows[0]?.az === '居中' && Math.abs(uiSingle.rows[0].x + uiSingle.rows[0].width / 2 - 154) < 6 &&
+    stSingle?.spatial?.state === 'single' && stSingle.spatial.tabs[0]?.confirm.kind === 'ok' && pageSingle?.on === false,
+    { audible: solo, ui: uiSingle, st: stSingle?.spatial, page: pageSingle });
+
+  // 再开一个同源音频的页面（标题很长）：两个都接得进音频图
+  const H = await openPage(c, url('h.test', '/long'));
+  const idH = await tabId(url('h.test', '/long'));
+  await toFront(idF);
+  const pair = await until(audibleIds, (ids) => ids.length === 2 && ids.includes(idH), 8000);
+  const uiTwo = await until(pageUi, (u) => u.rows.length === 2 && u.rows.every((r) => r.ok), 5000);
+  const pagesTwo = [];
+  for (const id of pair) pagesTwo.push(brief(await spatial(id)));
+  check('弹窗·双标签：确认图形与当前蓝框，左右位置对应页面实际方位',
+    pair.length === 2 && uiTwo.spatial.includes('✓') && uiTwo.ok &&
+    same(uiTwo.rows.map((r) => r.az), labels(2)) && uiTwo.rows.every((r) => r.ok && r.mark === '✓') &&
+    uiTwo.rows[0].x < uiTwo.rows[1].x && uiTwo.rows.filter((r) => r.here).length === 1 && uiTwo.rows[pair.indexOf(idF)]?.here === true &&
+    uiTwo.rows[pair.indexOf(idH)]?.title.startsWith('一个标题特别长的页面') &&
+    pagesTwo.every((p, i) => p?.on === true && p.az === shared.spatialAzimuths(2)[i] && p.n >= 1),
+    { audible: pair, ui: uiTwo, pages: pagesTwo });
+  await c.eval(`(() => { for (const d of document.querySelectorAll('details[open]')) d.querySelector('summary').click(); })()`, P);
+  const quietDefaults = await c.eval(`({ text: document.body.innerText, closed: [...document.querySelectorAll('details')].every((d) => !d.open) })`, P);
+  check('正常默认态没有逐项确认长句、当前页跟随长行或完整帧率句',
+    quietDefaults.closed && !/页面确认已生效|当前标签正在跟着转头|帧\/秒/.test(quietDefaults.text), quietDefaults);
+
+  // 第三个：media 页的视频跨域取音频流，进不了音频图。Chrome 算它在发声，后台也给它分了方位，页面里却没有东西可放
+  await c.eval(`document.getElementById('v').play().then(() => true)`, D.sessionId);
+  const trio = await until(audibleIds, (ids) => ids.length === 3 && ids.includes(idD), 8000);
+  const [atF, atH, atMedia] = [trio.indexOf(idF), trio.indexOf(idH), trio.indexOf(idD)];
+  const uiThree = await until(pageUi, (u) => u.rows.length === 3 && u.spatial.includes('2/3'), 5000);
+  check('弹窗·部分生效：比例与失败图形，具体原因在展开的详情里',
+    trio.length === 3 && !uiThree.spatial.includes('✓') && uiThree.spatial.includes('2/3') && uiThree.rows[atMedia]?.mark === '!' &&
+    !uiThree.ok && same(uiThree.rows.map((r) => r.az), labels(3)) &&
+    /没有生效/.test(uiThree.rows[atMedia]?.note ?? '') && /没有接上/.test(uiThree.rows[atMedia]?.note ?? '') && uiThree.rows[atMedia]?.ok === false &&
+    uiThree.rows[atF]?.ok === true && uiThree.rows[atH]?.ok === true && (await report(idD))?.graph === false,
+    { audible: trio, ui: uiThree });
+
+  // H 的主线程卡住 4 秒：声音照常在放，页面却答不了话。后台限时之后照样回复
+  await c.eval(`(() => {
+      document.getElementById('a').currentTime = 0;
+      setTimeout(() => { const end = Date.now() + 4000; while (Date.now() < end); }, 100);
+      return true;
+    })()`, H.sessionId);
+  await sleep(400);
+  const askedAt = Date.now();
+  const stHang = await pageStatus(idF);
+  const hangMs = Date.now() - askedAt;
+  const uiHang = await until(pageUi, (u) => /没有回答/.test(u.rows[atH]?.note ?? ''), 3000);
+  check('弹窗·空间音频：一个页面卡住不回答时，后台限时之后照样回复，那一条写「页面没有回答，无法确认」，不写已生效；别的标签照常',
+    stHang?.spatial?.tabs?.[atH]?.confirm.kind === 'no-answer' && stHang.spatial.tabs[atF]?.confirm.kind === 'ok' && hangMs < 1500 &&
+    /没有回答/.test(uiHang.rows[atH]?.note ?? '') && /无法确认/.test(uiHang.rows[atH]?.note ?? '') && uiHang.rows[atH]?.ok === false &&
+    uiHang.rows[atF]?.ok === true && !/工作中/.test(uiHang.spatial), { hangMs, st: stHang?.spatial, ui: uiHang });
+  const uiUnstuck = await until(pageUi, (u) => u.rows.length === 3 && u.rows[atH]?.ok === true, 10000);
+
+  // 页面里没有自述（扩展更新后还没刷新的旧页面就是这样），或者报回来的东西不合约定（字段不全、自相矛盾）：都当作没有回答
+  await c.eval(`(() => { window.__wsKeep = window.__wsReport; delete window.__wsReport; return true; })()`, H.sessionId);
+  const uiOld = await until(pageUi, (u) => /没有回答/.test(u.rows[atH]?.note ?? ''), 4000);
+  await c.eval(`(() => { window.__wsReport = () => ({ graph: true, on: 'yes', az: -60 }); return true; })()`, H.sessionId);
+  const stPartial = await pageStatus(idF);
+  // 字段齐全、类型都对，但没有音频图却说在运行、有节点：页面一侧不可能这样报
+  await c.eval(`(() => { window.__wsReport = () => ({ graph: false, running: true, media: 0, playing: 0, bypass: 0, on: true,
+      panner: true, az: ${shared.spatialAzimuths(3)[atH]}, at: ${shared.spatialAzimuths(3)[atH]}, poseFrames: 0, poseAgeMs: null, turnErr: null }); return true; })()`, H.sessionId);
+  const stContradict = await pageStatus(idF);
+  await c.eval(`(() => { window.__wsReport = window.__wsKeep; delete window.__wsKeep; return true; })()`, H.sessionId);
+  const uiRestored = await until(pageUi, (u) => u.rows[atH]?.ok === true, 4000);
+  check('弹窗·空间音频：页面里没有自述、或报回来的东西不合约定（字段不全、自相矛盾）时写没有回答，不采信；卡住的页面恢复、自述还原后回到已生效',
+    uiUnstuck.rows[atH]?.ok === true && /没有回答/.test(uiOld.rows[atH]?.note ?? '') && uiOld.rows[atH]?.ok === false &&
+    stPartial?.spatial?.tabs?.[atH]?.confirm.kind === 'no-answer' && stContradict?.spatial?.tabs?.[atH]?.confirm.kind === 'no-answer' &&
+    uiRestored.rows[atH]?.ok === true,
+    { old: uiOld.rows[atH], partial: stPartial?.spatial?.tabs?.[atH], contradict: stContradict?.spatial?.tabs?.[atH], restored: uiRestored.rows[atH] });
+
+  // 同一个页面里另有一路跨站的声音在放：它进不了音频图，不分左右，这一条不能写已生效
+  await c.eval(`(() => { window.__wsSide = new Audio('http://media.test:${port}/tone.wav'); window.__wsSide.loop = true;
+      return window.__wsSide.play().then(() => true); })()`, H.sessionId);
+  const uiBypass = await until(pageUi, (u) => /没有经过扩展/.test(u.rows[atH]?.note ?? ''), 5000);
+  const repBypass = await report(idH);
+  await c.eval(`(() => { window.__wsSide.pause(); return true; })()`, H.sessionId);
+  const uiBypassGone = await until(pageUi, (u) => u.rows[atH]?.ok === true, 5000);
+  check('弹窗·空间音频：页面里有一路声音没有经过扩展时，那一条写「有声音没有经过扩展」、不写已生效，整句不写工作中；那一路停下后回到已生效',
+    repBypass?.bypass === 1 && repBypass.playing >= 1 && /没有生效/.test(uiBypass.rows[atH]?.note ?? '') && uiBypass.rows[atH]?.ok === false &&
+    !/工作中/.test(uiBypass.spatial) && uiBypassGone.rows[atH]?.ok === true,
+    { report: repBypass, row: uiBypass.rows[atH], after: uiBypassGone.rows[atH] });
+
+  // 在弹窗里关掉空间音频开关，再打开
+  await c.eval(`document.getElementById('spatial').click()`, P);
+  const uiSpatialOff = await until(pageUi, (u) => /已关闭/.test(u.spatial) && u.rows.length === 0, 4000);
+  const pagesOff = [];
+  for (const id of [idF, idH]) pagesOff.push(brief(await spatial(id)));
+  await c.eval(`document.getElementById('spatial').click()`, P);
+  const uiSpatialOn = await until(pageUi, (u) => u.rows.length === 3 && u.rows.filter((r) => r.ok).length === 2, 5000);
+  check('弹窗·关闭：短状态，页面回到直连；再打开后显示三张卡片',
+    /已关闭/.test(uiSpatialOff.spatial) && uiSpatialOff.rows.length === 0 &&
+    pagesOff.every((p) => p?.on === false && p.n === 0) &&
+    uiSpatialOn.rows.length === 3 && uiSpatialOn.rows[atF]?.ok === true && uiSpatialOn.rows[atH]?.ok === true,
+    { off: uiSpatialOff, pages: pagesOff, on: uiSpatialOn });
+
+  // 拖动标签换位置：后台不重新分配，页面停在原来分到的方位上。弹窗对照的是后台实际发给它的方位，照样确认已生效
+  const byTitle = (u, re) => u.rows.find((r) => re.test(r.title));
+  const beforeMove = await until(pageUi, (u) => u.rows.length === 3 && u.rows.filter((r) => r.ok).length === 2, 4000);
+  const order0 = await audibleIds();
+  await W(`chrome.tabs.move(${order0[0]}, { index: -1 }).then(() => true)`);
+  const order1 = await until(audibleIds, (ids) => ids.length === 3 && ids[0] !== order0[0], 4000);
+  await sleep(1500);
+  const moved = await pageUi();
+  const keep = [/^smoke$/, /^一个标题特别长的页面/].map((re) => [byTitle(beforeMove, re), byTitle(moved, re)]);
+  check('弹窗·拖动：卡片保留实际方位，不按新顺序重新假定左右',
+    order1[0] !== order0[0] && moved.rows.length === 3 &&
+    keep.every(([a, b]) => a && b && a.az === b.az && a.x === b.x && a.ok && b.ok && b.mark === '✓'),
+    { order: [order0, order1], before: beforeMove.rows, after: moved.rows });
+
+  // 头部追踪：合成姿态源在发数据，当前标签是 F（有声音经过扩展）
+  const uiHeadIdle = await pageUi();
+  putHost();
+  await toggleHead();
+  const liveHead = await seeHead('streaming', working);
+  const uiFollow = await until(pageUi, (u) => /正在跟着转头/.test(u.headPage), 5000);
+  const repFollow = await report(idF);
+  check('弹窗·合成姿态：展开详情可见当前页诊断，页面实际收到姿态且朝向已跟上',
+    liveHead.ok && /正在跟着转头/.test(uiFollow.headPage) && uiFollow.headRow &&
+    repFollow?.graph === true && repFollow.running === true && repFollow.poseAgeMs !== null && repFollow.poseAgeMs < 2000 &&
+    repFollow.turnErr !== null && repFollow.turnErr < 20, { head: liveHead.ui.text, ui: uiFollow.headPage, page: repFollow });
+
+  // 当前标签换成没有声音的页面，再换成扩展进不去的页面
+  await toFront(idG);
+  const uiNoAudio = await until(pageUi, (u) => /没有接上它的声音/.test(u.headPage), 5000);
+  const idInner = await W(`chrome.tabs.create({ windowId: ${popupWin}, url: 'chrome://version/', active: true }).then((t) => t.id)`);
+  const uiInner = await until(pageUi, (u) => /进不去/.test(u.headPage), 5000);
+  await W(`chrome.tabs.remove(${idInner})`);
+  check('弹窗·头部追踪：后台在收姿态、当前标签却用不上时照实说（没有声音经过扩展的写转头听不出变化，扩展进不去的页面写无法确认），都不写正在跟着转头',
+    /没有接上它的声音/.test(uiNoAudio.headPage) && /听不出变化/.test(uiNoAudio.headPage) && !/正在跟着转头/.test(uiNoAudio.headPage) &&
+    /进不去/.test(uiInner.headPage) && /无法确认/.test(uiInner.headPage) && !/正在跟着转头/.test(uiInner.headPage),
+    { noAudio: uiNoAudio.headPage, inner: uiInner.headPage });
+  // 七个真实长标题媒体页；先停止旧的短标题页和跨域媒体，所有卡片来自原消息通道。
+  await c.eval(`document.getElementById('a').pause()`, FS);
+  await c.eval(`document.getElementById('v').pause()`, D.sessionId);
+  for (let i = 0; i < 6; i++) await openPage(c, url('long' + i + '.test', '/long'));
+  await toFront(idH);
+  const seven = await until(pageUi, (u) => u.rows.length === 7 && u.rows.every((r) => r.ok), 10000);
+  const bounds = await c.eval(`(() => {
+    const field = document.getElementById('spatialTabs');
+    const f = field.getBoundingClientRect();
+    return { width: document.body.clientWidth, scrollWidth: document.documentElement.scrollWidth,
+      fieldWidth: field.clientWidth, fieldScrollWidth: field.scrollWidth,
+      height: f.height, scrollHeight: field.scrollHeight,
+      titles: [...document.querySelectorAll('.tabTitle')].map((t) => ({ clipped: t.scrollWidth > t.clientWidth, nowrap: getComputedStyle(t).whiteSpace })) };
+  })()`, P);
+  check('七个长标题：全部确认、标题单行截短、方位区有界且横向无溢出',
+    seven.rows.length === 7 && seven.rows.every((r) => r.ok) && bounds.scrollWidth <= bounds.width &&
+    bounds.fieldScrollWidth <= bounds.fieldWidth && bounds.height <= 167 && bounds.scrollHeight >= bounds.height &&
+    bounds.titles.every((t) => t.clipped && t.nowrap === 'nowrap'), { rows: seven.rows, bounds });
+
+  // 关掉头部追踪：状态行消失，那一句换成未启用
+  await toFront(idF);
+  await toggleHead();
+  const uiHeadOff = await until(pageUi, (u) => /未启用/.test(u.headPage) && !u.headRow, 4000);
+  putHost({ path: hosts.sim.path });   // 清单还原成 smoke 启动时的样子
+  check('弹窗·头部追踪：开关关着时（打开之前、关掉之后）都写「未启用，声音位置固定，不随转头变化」，没有状态行',
+    [uiHeadIdle, uiHeadOff].every((u) => /未启用/.test(u.headPage) && /固定/.test(u.headPage) && /不随转头变化/.test(u.headPage) && !u.headRow),
+    { before: uiHeadIdle.headPage, after: uiHeadOff.headPage });
 }

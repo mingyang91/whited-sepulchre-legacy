@@ -1,7 +1,7 @@
 // 纯逻辑单测：在 node vm 里加载编译后的 shared.js，用假的媒体元素跑暂停/恢复状态机
 import { readFileSync } from 'node:fs';
 import { createContext, runInContext } from 'node:vm';
-import { createFrameParser, encodeFrame, quatFromYawPitchRoll } from '../tools/sim-pose.mjs';
+import { applySimStatus, createFrameParser, encodeFrame, initialStatus, quatFromYawPitchRoll, statusAllowsPose } from '../tools/sim-pose.mjs';
 
 const ROOT = new URL('..', import.meta.url).pathname;
 
@@ -18,7 +18,7 @@ export const loadShared = (extraGlobals = {}) => {
   const ctx = createContext({ URL, setTimeout, clearTimeout, Promise, Map, Set, console, ...extraGlobals });
   runInContext(readFileSync(`${ROOT}shared.js`, 'utf8'), ctx);
   // const 声明不挂在 global 上，借一段脚本把它们取出来
-  return runInContext('({ inList, listEntry, sameSite, hostOf, pageHost, normalizeHostLine, addHost, removeHost, iconState, parseSettings, parsePause, spatialAzimuths, poseBasis, wsMediaSweep })', ctx);
+  return runInContext('({ inList, listEntry, sameSite, hostOf, pageHost, normalizeHostLine, addHost, removeHost, iconState, parseSettings, parsePause, spatialAzimuths, poseBasis, parseHostStatus, headStatusOf, parsePageReport, spatialConfirmOf, spatialStatusOf, headPageOf, azLabel, spatialLineOf, spatialRowsOf, spatialConfirmLine, headPageLine, tabTitleOf, wsMediaSweep })', ctx);
 };
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -138,6 +138,74 @@ export const runUnit = async (check) => {
       JSON.stringify(got) === JSON.stringify([{ cmd: 'zero' }, { cmd: 'stop' }]), got);
   }
 
+  // —— 头部追踪的状态帧：按版本和字段校验，不合约定的整帧不认 ——
+  {
+    const ok = { type: 'status', v: 1, source: 'motion', auth: 'notDetermined', available: true, headphones: null, error: null };
+    const parsed = S.parseHostStatus({ ...ok, future: { anything: 1 } });
+    check('状态帧：契约里的例子被接受，不认识的多余字段不影响结果',
+      JSON.stringify(parsed) === JSON.stringify({ source: 'motion', auth: 'notDetermined', available: true, headphones: null, error: null }),
+      parsed);
+    const bad = [
+      { ...ok, v: 2 }, { ...ok, v: '1' }, { ...ok, type: 'pose' }, { ...ok, source: 'gyro' }, { ...ok, auth: 'maybe' },
+      { ...ok, available: 'yes' }, { ...ok, headphones: 1 }, { ...ok, error: 7 }, { ...ok, q: [1, 0, 0, 0], t: 1 },
+      { type: 'status', v: 1 }, null, 'status', [ok],
+    ];
+    check('状态帧：版本不是 1、取值不在约定内、类型不对、缺字段或带着姿态帧的 q 的一律不认',
+      bad.every((b) => S.parseHostStatus(b) === null), bad.map((b) => S.parseHostStatus(b) === null));
+    const long = S.parseHostStatus({ ...ok, error: `多行\n错误 ${'x'.repeat(400)}` });
+    const emoji = S.parseHostStatus({ ...ok, error: '😀'.repeat(150) });
+    check('状态帧：error 压成一行并限制在 200 字符以内；没超长的原样保留，不添省略号、不切坏表情符号',
+      Boolean(long) && Array.from(long.error).length === 200 && long.error.endsWith('…') && !/\n/.test(long.error) &&
+      long.error.startsWith('多行 错误') && emoji?.error === '😀'.repeat(150),
+      { length: long?.error.length, emoji: emoji?.error.length });
+    // 模拟 host 自己发的状态帧也得过这道校验，不然端到端测的就不是契约
+    check('模拟 host 的状态帧符合同一份约定', S.parseHostStatus(initialStatus())?.source === 'sim' &&
+      S.parseHostStatus(applySimStatus(initialStatus(), { source: 'motion', auth: 'denied', headphones: false, error: 'e' }))?.auth === 'denied' &&
+      applySimStatus(initialStatus(), { source: 'motion' }).source === 'motion' && applySimStatus(initialStatus(), { source: 'x' }).source === 'sim');
+    check('模拟 host：被拒绝授权、数据不可用或耳机断开时不发姿态，状态没变不算变化',
+      statusAllowsPose(initialStatus()) && !statusAllowsPose(applySimStatus(initialStatus(), { auth: 'denied' })) &&
+      !statusAllowsPose(applySimStatus(initialStatus(), { available: false })) &&
+      !statusAllowsPose(applySimStatus(initialStatus(), { headphones: false })) &&
+      (() => { const s = initialStatus(); return applySimStatus(s, { auth: 'notRequired', bogus: 1 }) === s; })());
+  }
+
+  // —— 头部追踪的状态判定：只看观察到的事实，端口开着不等于在工作 ——
+  {
+    const base = { enabled: true, mac: true, connected: true, failure: null, connectedMs: 10000, host: null, poseAgeMs: null, hz: 0 };
+    const host = { source: 'motion', auth: 'authorized', available: true, headphones: true, error: null };
+    const st = (over) => S.headStatusOf({ ...base, ...over }).state;
+    check('状态判定：开关关着是 off，不是 macOS 是 unsupported，都先于连接情况',
+      st({ enabled: false, mac: false, failure: 'x' }) === 'off' && st({ mac: false, connected: false, failure: 'x' }) === 'unsupported' &&
+      st({ mac: null, connected: false }) === 'connecting');
+    const lost = (failure) => S.headStatusOf({ ...base, connected: false, failure });
+    check('状态判定：没有连接时按 Chrome 给的断开原因分成找不到、没登记、没起来三种，原文带在 error 里；只是碰巧含有同样字眼的别的错误不算前两种',
+      lost('Specified native messaging host not found.').state === 'no-host' &&
+      lost('Access to the specified native messaging host is forbidden.').state === 'forbidden' &&
+      lost('Failed to start native messaging host.').state === 'host-failed' &&
+      lost('Native host has exited.').state === 'host-failed' && lost('').state === 'host-failed' &&
+      lost('dyld: Library not found').state === 'host-failed' && lost('Operation forbidden by policy').state === 'host-failed' &&
+      lost('Native host has exited.').error === 'Native host has exited.' && lost('').error === undefined,
+      lost('Native host has exited.'));
+    check('状态判定：连着但一帧姿态都没有时不算工作中（端口刚打开先算 connecting，过了宽限是 waiting；旧 host 没有状态帧也一样）',
+      st({ connectedMs: 200 }) === 'connecting' && st({ connectedMs: 5000 }) === 'waiting' &&
+      st({ host }) === 'waiting' && st({ host, connectedMs: 200 }) === 'connecting' &&
+      st({ host: { ...host, auth: 'denied' }, connectedMs: 200 }) === 'unauthorized');
+    const live = S.headStatusOf({ ...base, host: { ...host, source: 'sim' }, poseAgeMs: 40, hz: 25 });
+    check('状态判定：3 秒内有姿态帧才是 streaming，带最近 1 秒的帧数；超过 3 秒退回按状态帧判断；host 刚报的错误在 streaming 时也带着',
+      live.state === 'streaming' && live.hz === 25 && live.source === 'sim' && live.error === undefined &&
+      st({ poseAgeMs: 2900, hz: 0 }) === 'streaming' && st({ poseAgeMs: 3100 }) === 'waiting' &&
+      st({ host: { ...host, headphones: false }, poseAgeMs: 3100 }) === 'no-headphones' &&
+      S.headStatusOf({ ...base, host: { ...host, error: 'boom' }, poseAgeMs: 500, hz: 3 }).error === 'boom', live);
+    check('状态判定：没有姿态时依次看 数据不可用、被拒绝或受限、尚未授权、耳机没连上',
+      st({ host: { ...host, available: false, auth: 'denied', headphones: false } }) === 'unavailable' &&
+      st({ host: { ...host, auth: 'denied', headphones: false } }) === 'unauthorized' &&
+      st({ host: { ...host, auth: 'restricted' } }) === 'unauthorized' &&
+      st({ host: { ...host, auth: 'notDetermined', headphones: false } }) === 'needs-auth' &&
+      st({ host: { ...host, headphones: false } }) === 'no-headphones' &&
+      st({ host: { ...host, headphones: null, auth: 'unknown' } }) === 'waiting' &&
+      S.headStatusOf({ ...base, host: { ...host, auth: 'denied', error: 'boom' } }).error === 'boom');
+  }
+
   // —— 空间音频的方位分配：0 到 5 路查表，更多路数均匀铺开，都在 [-60, 60] 内 ——
   check('方位分配：0 到 5 路按定好的表（一路在正前，两路分居左右）',
     JSON.stringify(S.spatialAzimuths(0)) === '[]' &&
@@ -164,6 +232,189 @@ export const runUnit = async (check) => {
       S.spatialAzimuths(6)[1] === -36 && S.spatialAzimuths(7)[3] === 0 &&
       S.spatialAzimuths(9)[1] === -45 && S.spatialAzimuths(20)[19] === 60,
       { six: S.spatialAzimuths(6), eight: S.spatialAzimuths(8), nine: S.spatialAzimuths(9) });
+  }
+
+  // —— 弹窗里的工作状态：页面报告的校验、判定和文字。后台发过方位不算数，页面报告与分配一致才算 ——
+  {
+    // 一份「已生效」的页面报告：音频图在跑、接着一个在出声的媒体、声像节点在分配的方位上、姿态新鲜、朝向跟上了
+    const good = (az) => ({ graph: true, running: true, media: 1, playing: 1, bypass: 0, on: true, panner: true, az, at: az,
+      poseFrames: 40, poseAgeMs: 30, turnErr: 0.5 });
+    // 直连：没有声像节点
+    const direct = { ...good(0), on: false, panner: false, at: null };
+    const same = (x, y) => JSON.stringify(x) === JSON.stringify(y);
+    // 给人看的句子里不该出现的内部名词
+    const JARGON = /panner|listener|host|content|script|AudioContext|context|节点|音频图/i;
+
+    check('页面报告：字段齐全、类型对的被接受，多余字段不看；类型不对、负数、不是有限数、缺字段的整份不认',
+      same(S.parsePageReport({ ...good(-30), extra: { x: 1 } }), good(-30)) &&
+      same(S.parsePageReport(direct), direct) &&
+      [null, undefined, 'report', 7, [good(0)], {}, { ...good(0), graph: 1 }, { ...good(0), running: 'yes' },
+        { ...good(0), media: -1 }, { ...good(0), media: 1.5 }, { ...good(0), playing: '1' }, { ...good(0), bypass: -1 },
+        { ...good(0), on: null },
+        { ...good(0), panner: undefined }, { ...good(0), az: Number.NaN }, { ...good(0), at: 'left' },
+        { ...good(0), at: Number.POSITIVE_INFINITY }, { ...good(0), poseFrames: -3 }, { ...good(0), poseAgeMs: -1 },
+        { ...good(0), poseAgeMs: 'now' }, { ...good(0), turnErr: -2 }, { ...good(0), turnErr: Number.NaN },
+        (() => { const { media, ...rest } = good(0); void media; return rest; })(),
+        (() => { const { bypass, ...rest } = good(0); void bypass; return rest; })(),
+      ].every((bad) => S.parsePageReport(bad) === null));
+    const noGraph = { graph: false, running: false, media: 0, playing: 0, bypass: 1, on: true, panner: false, az: -30, at: null,
+      poseFrames: 3, poseAgeMs: 20, turnErr: null };
+    check('页面报告：形状对、但页面一侧不可能出现的组合也整份不认（在出声的比接上的多、没有音频图却在运行或有节点、没有节点却有方位、没收到姿态却有帧龄）',
+      same(S.parsePageReport(noGraph), noGraph) &&
+      [{ ...good(0), playing: 2 }, { ...noGraph, running: true }, { ...noGraph, panner: true, at: -30 }, { ...noGraph, media: 1 },
+        { ...noGraph, turnErr: 0 }, { ...direct, at: 10 }, { ...good(0), poseFrames: 0 }, { ...good(0), poseFrames: 0, poseAgeMs: null },
+      ].every((bad) => S.parsePageReport(bad) === null) &&
+      S.parsePageReport({ ...good(0), poseFrames: 0, poseAgeMs: null, turnErr: null }) !== null);
+
+    const C = S.spatialConfirmOf;
+    const why = (az, over) => { const c = C(az, { ...good(az ?? 0), ...over }); return c.kind === 'no' ? c.reason : c.kind; };
+    check('页面确认的三种结果：页面报告与分配一致是已生效，对不上是没有生效并带原因，没有报告是没有回答（不猜）',
+      same(C(-30, good(-30)), { kind: 'ok' }) && same(C(-30, null), { kind: 'no-answer' }) &&
+      same(C(-30, { ...good(-30), on: false, panner: false, at: null }), { kind: 'no', reason: 'not-placed' }) &&
+      same(C(null, null), { kind: 'no-answer' }) && same(C(null, direct), { kind: 'ok' }),
+      { ok: C(-30, good(-30)), none: C(-30, null) });
+    check('没有生效的原因逐个分得开：音频图没建、没有接上媒体、被挂起、没有收到方位、不在分配的方位上、有声音没有经过扩展、接上的媒体没有在播、本该直连却还停着',
+      why(-30, { graph: false, running: false, media: 0, playing: 0, on: true, panner: false, at: null }) === 'no-graph' &&
+      why(-30, { media: 0, playing: 0 }) === 'no-media' &&
+      why(-30, { running: false }) === 'suspended' &&
+      why(-30, { on: false }) === 'not-placed' && why(-30, { panner: false, at: null }) === 'not-placed' &&
+      why(-30, { az: 30, at: 30 }) === 'elsewhere' && why(-30, { at: -12 }) === 'elsewhere' && why(-30, { at: null }) === 'elsewhere' &&
+      why(-30, { bypass: 1 }) === 'bypass' && why(-30, { bypass: 2, playing: 0 }) === 'bypass' &&
+      why(-30, { playing: 0 }) === 'idle' &&
+      why(null, { az: -30, at: -30 }) === 'stuck' && why(null, { on: false, az: 0, at: 0 }) === 'stuck' &&
+      C(null, { ...direct, on: true }).kind === 'ok' && C(null, { ...direct, bypass: 3 }).kind === 'ok',
+      { elsewhere: C(-30, { ...good(-30), at: -12 }), stuck: C(null, good(-30)) });
+    check('页面收到的方位要正是分配的那个数（相邻方位只差 5° 的 25 路也分得开），节点实际位置平滑移动的最后几度算一致',
+      why(-30, { az: -25, at: -25 }) === 'elsewhere' && why(-30, { az: -29.9 }) === 'elsewhere' && why(-30, { az: -30.01 }) === 'ok' &&
+      why(-55, { az: -60, at: -57 }) === 'elsewhere' && why(-55, { at: -57 }) === 'ok');
+    check('没有生效时带上页面里实际的方位；位置平滑移动的最后几度算一致，再远就不算',
+      same(C(-30, { ...good(-30), at: -12 }), { kind: 'no', reason: 'elsewhere', at: -12 }) &&
+      same(C(null, good(-30)), { kind: 'no', reason: 'stuck', at: -30 }) &&
+      same(C(-30, { ...good(-30), at: null }), { kind: 'no', reason: 'elsewhere' }) &&
+      C(60, { ...good(60), at: 56 }).kind === 'ok' && C(60, { ...good(60), at: 54 }).kind === 'no' &&
+      C(0, good(0)).kind === 'ok');
+
+    const tab = (title, report, over = {}) => ({ title, current: false, web: true, report, ...over });
+    // 标签被拖动换了位置：后台没有重新分配，页面停在它实际收到的方位上，对照的是后台实际发出的那一个
+    const swapped = S.spatialStatusOf({ enabled: true, tabs: [tab('b', good(30), { sent: 30 }), tab('a', good(-30), { sent: -30 })] });
+    const sentOff = S.spatialStatusOf({ enabled: true, tabs: [tab('a', direct, { sent: null }), tab('b', good(30), { sent: 30 })] });
+    const unsent = S.spatialStatusOf({ enabled: true, tabs: [tab('b', good(30)), tab('a', good(-30))] });
+    check('定位时对照后台实际发给每个标签的方位：换了位置的标签照实写它所在的方位并确认已生效；后台发的是直连就按直连核对；后台没有记录时按当前顺序算',
+      same(swapped.tabs.map((t) => t.az), [30, -30]) && swapped.confirmed === 2 &&
+      sentOff.tabs[0].az === null && sentOff.tabs[0].confirm.kind === 'ok' && sentOff.confirmed === 2 &&
+      same(unsent.tabs.map((t) => t.az), [-30, 30]) && unsent.confirmed === 0 &&
+      S.spatialStatusOf({ enabled: false, tabs: [tab('a', direct, { sent: 30 })] }).tabs[0].az === null,
+      { swapped: swapped.tabs.map((t) => [t.az, t.confirm.kind]), unsent: unsent.tabs.map((t) => [t.az, t.confirm.kind]) });
+    const off = S.spatialStatusOf({ enabled: false, tabs: [tab('a', direct), tab('b', direct)] });
+    const silent = S.spatialStatusOf({ enabled: true, tabs: [] });
+    const single = S.spatialStatusOf({ enabled: true, tabs: [tab('a', direct, { current: true })] });
+    const two = S.spatialStatusOf({ enabled: true, tabs: [tab('a', good(-30), { current: true }), tab('b', good(30))] });
+    const three = S.spatialStatusOf({ enabled: true, tabs: [tab('a', good(-60)), tab('b', good(0)), tab('c', good(60))] });
+    const line = (s) => S.spatialLineOf(s).text;
+    check('关闭、无声音、单标签居中分别显示；单标签保留居中卡片，健康多标签显示确认标记',
+      off.state === 'off' && off.tabs.every((t) => t.az === null) && /关闭/.test(line(off)) && S.spatialRowsOf(off).length === 0 &&
+      silent.state === 'silent' && /无声音/.test(line(silent)) && S.spatialRowsOf(silent).length === 0 &&
+      single.state === 'single' && single.tabs[0].az === null && /居中/.test(line(single)) && S.spatialRowsOf(single).length === 1 &&
+      two.state === 'active' && same(two.tabs.map((t) => t.az), S.spatialAzimuths(2)) &&
+      same(three.tabs.map((t) => t.az), S.spatialAzimuths(3)) &&
+      [two, three].every((s) => /✓/.test(line(s)) && S.spatialLineOf(s).tone === 'ok') &&
+      two.tabs[0].current && !two.tabs[1].current, { off: line(off), silent: line(silent), single: line(single), two: line(two) });
+
+    // 三种确认结果的每一种组合：只有全部已生效才显示成功图形。
+    const kinds = { ok: (az) => good(az), no: () => ({ ...good(0), graph: false, running: false, media: 0, playing: 0, on: false, panner: false, at: null, turnErr: null }), none: () => null };
+    const combos = [];
+    for (const a of Object.keys(kinds)) for (const b of Object.keys(kinds)) for (const c of Object.keys(kinds)) {
+      const az = S.spatialAzimuths(3);
+      const s = S.spatialStatusOf({ enabled: true, tabs: [a, b, c].map((k, i) => tab(k, kinds[k](az[i]))) });
+      const l = S.spatialLineOf(s);
+      const all = a === 'ok' && b === 'ok' && c === 'ok';
+      combos.push(l.text.includes('✓') === all && (l.tone === 'ok') === all &&
+        s.confirmed === [a, b, c].filter((k) => k === 'ok').length);
+    }
+    const partial = S.spatialStatusOf({ enabled: true, tabs: [tab('a', good(-30)), tab('b', null)] });
+    const none = S.spatialStatusOf({ enabled: true, tabs: [tab('a', null), tab('b', null)] });
+    check('任一标签未知或失败就不显示整体成功；27 种组合保留确认边界，部分生效标明比例',
+      combos.length === 27 && combos.every(Boolean) && !line(partial).includes('✓') && line(partial).includes('1/2') &&
+      line(none).includes('?') && S.spatialLineOf(none).tone === 'bad', { partial: line(partial), none: line(none) });
+
+    const row = (confirm, over = {}) => S.spatialConfirmLine({ title: 't', current: false, web: true, az: -30, confirm, ...over });
+    const reasons = ['no-graph', 'no-media', 'suspended', 'not-placed', 'elsewhere', 'bypass', 'idle', 'stuck'];
+    const rows = [row({ kind: 'ok' }), row({ kind: 'no-answer' }), row({ kind: 'no-answer' }, { web: false }),
+      ...reasons.map((reason) => row({ kind: 'no', reason })), ...reasons.map((reason) => row({ kind: 'no', reason, at: 30 }))];
+    check('每个标签下面的那一句：已生效只给页面确认过的；没有回答写明无法确认；没有生效的各写各的原因，被挂起的让人点一下页面',
+      rows[0].tone === 'ok' && /确认已生效/.test(rows[0].text) &&
+      rows.slice(1).every((r) => r.tone === 'bad' && !/确认已生效|工作中/.test(r.text)) &&
+      /没有回答/.test(rows[1].text) && /无法确认/.test(rows[1].text) && /进不去/.test(rows[2].text) && /无法确认/.test(rows[2].text) &&
+      new Set(rows.slice(3, 11).map((r) => r.text)).size === 8 &&
+      /点一下/.test(row({ kind: 'no', reason: 'suspended' }).text) &&
+      /没有经过扩展/.test(row({ kind: 'no', reason: 'bypass' }).text) && !/经过扩展/.test(row({ kind: 'no', reason: 'idle' }).text) &&
+      /右 30°/.test(row({ kind: 'no', reason: 'elsewhere', at: 30 }).text) && /右 30°/.test(row({ kind: 'no', reason: 'stuck', at: 30 }).text),
+      rows.map((r) => r.text));
+
+    // 本该直连的标签，页面却报声像节点还在：不能照写「普通立体声」「保持居中」
+    const offStuck = S.spatialStatusOf({ enabled: false, tabs: [tab('a', good(-30)), tab('b', direct)] });
+    const singleStuck = S.spatialStatusOf({ enabled: true, tabs: [tab('a', good(30))] });
+    check('开关关着或只有 1 个在发声时，页面报告还停在原来的位置上就照实说，并把那个标签列出来',
+      line(offStuck).includes('!') && S.spatialRowsOf(offStuck).length === 1 && S.spatialRowsOf(offStuck)[0].title === 'a' &&
+      line(singleStuck).includes('!') && S.spatialRowsOf(singleStuck).length === 1 &&
+      S.spatialLineOf(offStuck).tone === 'bad' && S.spatialLineOf(singleStuck).tone === 'bad',
+      { off: line(offStuck), single: line(singleStuck) });
+
+    // 开关关着或只有 1 个在发声时，扩展进得去的页面没有回答：不能照写「普通立体声」「保持居中」
+    const offSilent = S.spatialStatusOf({ enabled: false, tabs: [tab('a', null), tab('b', direct)] });
+    const singleSilent = S.spatialStatusOf({ enabled: true, tabs: [tab('a', null)] });
+    const offInner = S.spatialStatusOf({ enabled: false, tabs: [tab('a', null, { web: false })] });
+    check('开关关着或只有 1 个在发声时，有页面没有回答就写无法确认并把它列出来；扩展进不去的页面里本来就没有定位，不列',
+      line(offSilent).includes('?') && S.spatialLineOf(offSilent).tone === 'bad' &&
+      S.spatialRowsOf(offSilent).length === 1 && S.spatialRowsOf(offSilent)[0].title === 'a' &&
+      line(singleSilent).includes('?') && S.spatialRowsOf(singleSilent).length === 1 &&
+      /关闭/.test(line(offInner)) && S.spatialRowsOf(offInner).length === 0,
+      { off: line(offSilent), single: line(singleSilent), inner: line(offInner) });
+
+    check('方位的说法：0 是正前，负在左、正在右，带度数；小数留一位；不定位是居中',
+      S.azLabel(0) === '正前' && S.azLabel(-60) === '左 60°' && S.azLabel(30) === '右 30°' &&
+      S.azLabel(17.14) === '右 17.1°' && S.azLabel(-0.01) === '正前' && S.azLabel(null) === '居中' &&
+      same(S.spatialAzimuths(7).map(S.azLabel), ['左 60°', '左 40°', '左 20°', '正前', '右 20°', '右 40°', '右 60°']));
+
+    check('标签标题：压成一行，超过 200 个字符截短并以省略号结尾，不切坏表情符号；没有标题时用域名',
+      S.tabTitleOf('  多行\n标题  ', 'https://a.test/') === '多行 标题' &&
+      Array.from(S.tabTitleOf('长'.repeat(300), undefined)).length === 200 && S.tabTitleOf('长'.repeat(300), undefined).endsWith('…') &&
+      S.tabTitleOf('长'.repeat(120), undefined) === '长'.repeat(120) &&
+      S.tabTitleOf('😀'.repeat(200), undefined) === '😀'.repeat(200) &&
+      S.tabTitleOf('', 'https://www.example.com/x') === 'example.com' && S.tabTitleOf(undefined, undefined).length > 0);
+
+    // —— 头部追踪在当前标签里有没有用上 ——
+    const H = (head, tabSeen) => S.headPageOf({ head, tab: tabSeen }).state;
+    const streaming = { state: 'streaming', hz: 40 };
+    const page = (over = {}) => ({ web: true, report: { ...good(0), ...over } });
+    check('头部追踪的页面确认：开关关着是未启用；后台此刻没有在收姿态时不看页面（哪怕页面报告一切正常）',
+      H({ state: 'off' }, page()) === 'off' &&
+      ['unsupported', 'connecting', 'no-host', 'forbidden', 'host-failed', 'needs-auth', 'unauthorized', 'unavailable', 'no-headphones', 'waiting']
+        .every((state) => H({ state }, page()) === 'idle') &&
+      H({ state: 'streaming', hz: 0 }, page()) === 'idle' && H({ state: 'streaming' }, page()) === 'idle');
+    check('头部追踪的页面确认：后台在收姿态时，页面最近收到了、有声音经过扩展、音频在跑、朝向跟上了，才算在跟随；缺哪一项说哪一项',
+      H(streaming, page()) === 'following' &&
+      H(streaming, null) === 'no-tab' &&
+      H(streaming, { web: true, report: null }) === 'no-answer' &&
+      H(streaming, page({ poseAgeMs: null })) === 'not-received' && H(streaming, page({ poseAgeMs: 2500 })) === 'not-received' &&
+      H(streaming, page({ poseAgeMs: 1900 })) === 'following' &&
+      H(streaming, page({ graph: false, running: false, media: 0, turnErr: null })) === 'no-audio' && H(streaming, page({ media: 0 })) === 'no-audio' &&
+      H(streaming, page({ running: false })) === 'suspended' &&
+      H(streaming, page({ turnErr: null })) === 'lagging' && H(streaming, page({ turnErr: 45 })) === 'lagging' &&
+      H(streaming, page({ turnErr: 15 })) === 'following' &&
+      S.headPageOf({ head: streaming, tab: { web: false, report: null } }).web === false);
+    const states = ['off', 'idle', 'no-tab', 'no-answer', 'not-received', 'no-audio', 'suspended', 'lagging', 'following'];
+    const lines = states.map((state) => S.headPageLine({ state, web: true }));
+    check('头部追踪的那一句：关着写未启用、位置固定、不随转头变化；后台没在收时不另起一行；只有在跟随才是确认的语气，其余各说各的情况',
+      /未启用/.test(lines[0].text) && /固定/.test(lines[0].text) && /不随转头变化/.test(lines[0].text) && lines[0].tone === '' &&
+      lines[1] === null && lines[8].tone === 'ok' && lines.slice(2, 8).every((l) => l.tone !== 'ok') &&
+      new Set(lines.filter(Boolean).map((l) => l.text)).size === 8 &&
+      /没有收到/.test(lines[4].text) && /点一下/.test(lines[6].text) &&
+      /进不去/.test(S.headPageLine({ state: 'no-answer', web: false }).text), lines.map((l) => l?.text ?? null));
+
+    const said = [off, silent, single, two, three, partial, none, offStuck, singleStuck, offSilent, singleSilent].map(line)
+      .concat(rows.map((r) => r.text), lines.filter(Boolean).map((l) => l.text), [S.headPageLine({ state: 'no-answer', web: false }).text]);
+    check('给人看的句子里没有内部名词', said.every((t) => !JARGON.test(t)), said.filter((t) => JARGON.test(t)));
   }
 
   // —— 暂停/恢复状态机：只恢复被本功能暂停的元素 ——

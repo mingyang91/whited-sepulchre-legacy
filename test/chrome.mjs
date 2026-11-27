@@ -1,6 +1,6 @@
 // 测试用的独立 Chrome：临时 user-data-dir（/tmp 下，用完删除）+ --load-extension + CDP
 import { spawn } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -62,7 +62,7 @@ export const SPACE = { key: ' ', code: 'Space', vk: 32, text: ' ' };
 export const ESC = { key: 'Escape', code: 'Escape', vk: 27 };
 
 /** 把扩展目录复制到临时路径后加载：路径和仓库不同，正好验证 manifest key 让 ID 不变 */
-export const launch = async ({ extSrc, port, headless = true, extraArgs = [], nativeHosts = [] }) => {
+export const launch = async ({ extSrc, port = 0, headless = true, extraArgs = [], nativeHosts = [] }) => {
   if (!CHROME) {
     throw new Error('找不到 Chrome for Testing：运行 npx playwright install chromium，或用 WS_CHROME 指向它的可执行文件');
   }
@@ -72,10 +72,15 @@ export const launch = async ({ extSrc, port, headless = true, extraArgs = [], na
   const profile = join(work, 'profile');
   // Chrome 的用户级 native host 清单目录就是 <user-data-dir>/NativeMessagingHosts；
   // 放进临时 profile，测完随目录一起删掉，不碰真实 Chrome 配置。
-  if (nativeHosts.length) {
-    const dir = join(profile, 'NativeMessagingHosts');
-    mkdirSync(dir, { recursive: true });
-    for (const host of nativeHosts) writeFileSync(join(dir, `${host.name}.json`), JSON.stringify(host, null, 2));
+  // 目录总是建好并交给调用方：Chrome 每次连接都重新读清单，测试中途增删清单就能换 host。
+  const hostsDir = join(profile, 'NativeMessagingHosts');
+  mkdirSync(hostsDir, { recursive: true });
+  for (const host of nativeHosts) writeFileSync(join(hostsDir, `${host.name}.json`), JSON.stringify(host, null, 2));
+  // 默认让 Chrome 自己挑调试端口（0），再从这个临时 profile 的 DevToolsActivePort 里读出来：
+  // 连上的一定是刚起的这一个浏览器。指定了端口而它已经有别的程序在答话时不启动
+  if (port !== 0 && await fetch(`http://127.0.0.1:${port}/json/version`).then(() => true, () => false)) {
+    rmSync(work, { recursive: true, force: true });
+    throw new Error(`调试端口 ${port} 已被别的程序占用，先结束它再跑`);
   }
   const proc = spawn(CHROME, [
     ...(headless ? ['--headless=new'] : []),
@@ -93,10 +98,15 @@ export const launch = async ({ extSrc, port, headless = true, extraArgs = [], na
   ], { stdio: 'ignore' });
   let c;
   try {
+    let cdpPort = port;
     for (let i = 0; i < 80; i++) {
-      try { await fetch(`http://127.0.0.1:${port}/json/version`); break; } catch { await sleep(250); }
+      try {
+        if (port === 0) cdpPort = Number(readFileSync(join(profile, 'DevToolsActivePort'), 'utf8').split('\n')[0]);
+        if (cdpPort > 0) { await fetch(`http://127.0.0.1:${cdpPort}/json/version`); break; }
+      } catch { /* 还没起来 */ }
+      await sleep(250);
     }
-    c = await Cdp.open(port);
+    c = await Cdp.open(cdpPort);
   } catch (err) {
     try { proc.kill('SIGKILL'); } catch { /* ignore */ }
     rmSync(work, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
@@ -109,7 +119,7 @@ export const launch = async ({ extSrc, port, headless = true, extraArgs = [], na
     await Promise.race([exited, sleep(3000)]);
     rmSync(work, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   };
-  return { c, ext, work, stop };
+  return { c, ext, work, hostsDir, stop };
 };
 
 /** manifest key 固定下来的扩展 ID（路径变了也不变） */

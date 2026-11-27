@@ -31,8 +31,72 @@ interface PoseBasis {
   up: [number, number, number];
 }
 
+/** 姿态来自 AirPods（motion）还是合成轨迹（sim） */
+type HeadSource = 'motion' | 'sim';
+
+/** host 报告的「运动与健身」授权状态；sim 源固定 notRequired */
+type HeadAuth = 'authorized' | 'denied' | 'restricted' | 'notDetermined' | 'notRequired' | 'unknown';
+
+/** host -> 扩展的状态帧（{"type":"status","v":1,...}）校验后的内容；旧 host 不发这种帧 */
+interface HostStatus {
+  source: HeadSource;
+  auth: HeadAuth;
+  /** CMHeadphoneMotionManager.isDeviceMotionAvailable 当时的值，不代表硬件永久如此 */
+  available: boolean;
+  /** 耳机运动数据通道是否连着；host 还不知道时为 null */
+  headphones: boolean | null;
+  /** 系统给的最近一次错误文本，已限长；没有就是 null */
+  error: string | null;
+}
+
+/** 头部追踪链路现在卡在哪一步；只由观察到的事实推出（见 shared.ts 的 headStatusOf） */
+type HeadState =
+  | 'off'            // 设置里关着
+  | 'unsupported'    // 不是 macOS
+  | 'connecting'     // 刚发起连接，还没有结果
+  | 'no-host'        // Chrome 找不到 host 清单
+  | 'forbidden'      // 清单的 allowed_origins 里没有这个扩展
+  | 'host-failed'    // host 起不来、已退出，或其他断开原因
+  | 'needs-auth'     // 状态帧 auth = notDetermined
+  | 'unauthorized'   // 状态帧 auth = denied | restricted
+  | 'unavailable'    // 状态帧 available = false
+  | 'no-headphones'  // 状态帧 headphones = false
+  | 'waiting'        // 连着，但最近没有姿态帧，也不属于上面几种
+  | 'streaming';     // 最近 3 秒内有姿态帧
+
+/** 后台回给 popup 的头部追踪状态（head-status / head-retry 的回复） */
+interface HeadStatus {
+  state: HeadState;
+  /** streaming 时：最近 1 秒收到的姿态帧数 */
+  hz?: number;
+  /** 诊断文本，已限长：host 状态帧里的 error、断开时 Chrome 给的 lastError，或还没能发起连接的原因 */
+  error?: string;
+  /** 当前连接上 host 报过的姿态来源；旧 host 不报 */
+  source?: HeadSource;
+}
+
+/** headStatusOf 的输入：后台此刻观察到的事实 */
+interface HeadObservation {
+  /** 设置里的头部追踪开关 */
+  enabled: boolean;
+  /** 是不是 macOS；还没查到时为 null */
+  mac: boolean | null;
+  /** 有没有打开的 Native Messaging 端口 */
+  connected: boolean;
+  /** 最近一次断开时的 lastError 原文（可能是空串，未限长）；还没有断开过为 null */
+  failure: string | null;
+  /** 当前端口打开了多久（毫秒）；没有端口时为 0 */
+  connectedMs: number;
+  /** 当前连接上最近一帧合法状态帧 */
+  host: HostStatus | null;
+  /** 当前连接上最近一帧姿态距今多久（毫秒）；还没有收到过为 null */
+  poseAgeMs: number | null;
+  /** 最近 1 秒收到的姿态帧数 */
+  hz: number;
+}
+
 /** main-core 的头部姿态调试快照（只读普通值） */
-interface HeadState {
+interface HeadSnapshot {
   q: number[] | null;
   t: number | null;
   /** 收到并接受过多少帧，用于测更新频率 */
@@ -42,6 +106,143 @@ interface HeadState {
   hasCtx: boolean;
   forward: [number, number, number] | null;
   up: [number, number, number] | null;
+}
+
+/**
+ * 页面（main-core）自己报的此刻的实际状态：弹窗打开时后台按需读一次，校验后才用（shared.ts 的 parsePageReport）。
+ * 报的是现在是什么样，不是「收到过什么消息」
+ */
+interface PageReport {
+  /** 音频图建起来没有（有没有 AudioContext） */
+  graph: boolean;
+  /** AudioContext 是不是在运行；没有音频图时为 false */
+  running: boolean;
+  /** 接进音频图的媒体元素个数 */
+  media: number;
+  /** 其中此刻在出声的（在播、没有静音、音量不为 0） */
+  playing: number;
+  /** 顶层页面里在出声、却没有接进音频图的媒体元素个数：它们的声音不经过扩展（内嵌框架里的看不到，不算） */
+  bypass: number;
+  /** 页面最近一次收到的方位分配是不是「开」 */
+  on: boolean;
+  /** 声像节点在不在 */
+  panner: boolean;
+  /** 页面收到的方位（度） */
+  az: number;
+  /** 声像节点此刻实际所在的水平方位（度，由节点的位置反推）；没有节点、或位置还在原点时为 null */
+  at: number | null;
+  /** 收到并接受过多少帧姿态（含复位） */
+  poseFrames: number;
+  /** 最近一帧姿态距今多久（毫秒）；没有收到过、或最近一次是复位时为 null */
+  poseAgeMs: number | null;
+  /** 听者朝向与最近一帧姿态要求的朝向相差多少度；没有音频图、或没有收到过姿态时为 null */
+  turnErr: number | null;
+}
+
+/** 页面报告与分配对不上的原因 */
+type SpatialMiss =
+  | 'no-graph'     // 音频图没有建起来：这个页面的声音扩展没有接上
+  | 'no-media'     // 音频图在，但一个媒体元素也没有接上
+  | 'suspended'    // AudioContext 没有在运行
+  | 'not-placed'   // 页面没有收到「开」的方位，或声像节点不在
+  | 'elsewhere'    // 声像节点不在分配的方位上
+  | 'bypass'       // 页面里有在出声的媒体没有接进音频图：那一部分声音不分左右
+  | 'idle'         // 接上的媒体此刻都没有在播
+  | 'stuck';       // 本该回到直连，页面里的声像节点却还在
+
+/** 一个发声标签的页面确认结果：已生效、没有生效（带原因）、限定时间内没有回答 */
+type SpatialConfirm =
+  | { kind: 'ok' }
+  | { kind: 'no'; reason: SpatialMiss; /** 页面里实际的方位（度）；不知道时不带 */ at?: number }
+  | { kind: 'no-answer' };
+
+/**
+ * 后台看到的一个标签：扩展能不能进入这个页面（http/https 页面，并且读取没有被浏览器拒绝），
+ * 以及它的页面报告（没有回答、或进不去时为 null）
+ */
+interface PageSeen {
+  web: boolean;
+  report: PageReport | null;
+}
+
+/** spatialStatusOf 的输入里的一个发声标签 */
+interface SpatialTabObservation extends PageSeen {
+  title: string;
+  /** 是不是弹窗所在窗口的当前标签 */
+  current: boolean;
+  /**
+   * 后台最近一次实际发给这个标签的方位：数字是方位（度），null 是直连；后台没有记录时不带
+   * （service worker 被回收之后，记录要等下一次分配才有）
+   */
+  sent?: number | null;
+}
+
+/** spatialStatusOf 的输入：设置里的开关，和按分配顺序排好的发声标签 */
+interface SpatialObservation {
+  enabled: boolean;
+  tabs: SpatialTabObservation[];
+}
+
+type SpatialMode =
+  | 'off'       // 设置里关着
+  | 'silent'    // 开着，没有标签在发声
+  | 'single'    // 开着，只有 1 个标签在发声：保持居中，不定位
+  | 'active';   // 开着，2 个以上在发声：各自分配了方位
+
+/** 一个发声标签的状态 */
+interface SpatialTabStatus {
+  title: string;
+  current: boolean;
+  web: boolean;
+  /** 分配给它的方位（度）；不定位（直连）时为 null */
+  az: number | null;
+  confirm: SpatialConfirm;
+}
+
+/** 空间音频此刻的工作状态；只由观察到的事实推出（见 shared.ts 的 spatialStatusOf） */
+interface SpatialStatus {
+  state: SpatialMode;
+  /** 在发声的标签数 */
+  count: number;
+  /** 其中页面确认与分配一致的个数 */
+  confirmed: number;
+  tabs: SpatialTabStatus[];
+}
+
+/** 头部追踪在弹窗所在窗口的当前标签里有没有用上 */
+type HeadPageState =
+  | 'off'            // 头部追踪关着
+  | 'idle'           // 后台此刻没有在收姿态：卡在哪一步由状态行说
+  | 'no-tab'         // 找不到当前标签
+  | 'no-answer'      // 当前标签在限定时间内没有回答
+  | 'not-received'   // 后台在收姿态，页面最近却没有收到
+  | 'no-audio'       // 页面收到了，但没有声音经过扩展
+  | 'suspended'      // 页面收到了，AudioContext 没有在运行
+  | 'lagging'        // 页面收到了，听者朝向却没有跟上
+  | 'following';     // 页面在按姿态更新听者朝向
+
+interface HeadPageStatus {
+  state: HeadPageState;
+  /** no-answer 时：当前标签是不是普通网页 */
+  web?: boolean;
+}
+
+/** headPageOf 的输入：后台的头部追踪状态，和当前标签（找不到为 null） */
+interface HeadPageObservation {
+  head: HeadStatus;
+  tab: PageSeen | null;
+}
+
+/** 弹窗里的一句状态：文字和语气（ok 绿、bad 黄、空串是普通） */
+interface StatusLine {
+  text: string;
+  tone: 'ok' | 'bad' | '';
+}
+
+/** 后台回给 popup 的 page-status：空间音频的工作状态，和头部追踪在当前标签里的确认 */
+interface PageStatusReply {
+  spatial: SpatialStatus;
+  head: HeadPageStatus;
 }
 
 /** 后台发给标签页 content script 的方位分配；content 再转成 { __tc: 'place' } 给页面 */
@@ -216,5 +417,7 @@ interface Window {
   /** main-core 的空间音频调试钩子（只读快照，不含 AudioNode 本身） */
   __wsSpatial?: () => SpatialState;
   /** main-core 的头部姿态调试钩子：listener 的当前 forward/up 与最近一帧 */
-  __wsHead?: () => HeadState;
+  __wsHead?: () => HeadSnapshot;
+  /** main-core 报给弹窗工作状态用的自述：此刻的音频图、声像节点和姿态（只读普通值） */
+  __wsReport?: () => PageReport;
 }

@@ -72,6 +72,10 @@
             return;
         const now = Date.now();
         const prev = peers.get(entry.id);
+        // 板子是整块回灌的：别的标签用旧读写回的条目、已经关掉的标签留下的条目都会一遍遍重来。
+        // 只认比已知更新、且没有过期的心跳，播放状态和可听保持不会被旧条目刷新或倒退
+        if ((prev && entry.ts <= prev.ts) || now - entry.ts > CFG.expireMs)
+            return;
         const audible = entry.playing !== undefined ? entry.playing === 1 : entry.db > CFG.silentDb;
         peers.set(entry.id, {
             ...entry,
@@ -277,6 +281,7 @@
     const setSpatial = (on, az, el) => {
         if (on === spatialOn && az === spatialAz && el === spatialEl)
             return; // 重复消息不重排一遍
+        const toggled = on !== spatialOn;
         spatialOn = on;
         spatialAz = az;
         spatialEl = el;
@@ -286,8 +291,10 @@
             return; // 音频图还没建起来：attach 时按当前状态接线
         if (on)
             placeAt(ensurePanner(), az, el, ctx.currentTime);
-        for (const rec of attached.values())
-            wire(rec);
+        // 只换方位时 panner 已经在路径上，挪位置就够了；只有开关变了才把每一路 gain 改接
+        if (toggled)
+            for (const rec of attached.values())
+                wire(rec);
     };
     const attach = (el) => {
         if (attached.has(el) || !eligible(el))
@@ -506,6 +513,56 @@
             hasCtx: ctx !== null,
             forward: l ? [l.forwardX.value, l.forwardY.value, l.forwardZ.value] : null,
             up: l ? [l.upX.value, l.upY.value, l.upZ.value] : null,
+        };
+    };
+    // 弹窗的工作状态用的自述。后台在弹窗打开时按需来读（chrome.scripting.executeScript），页面自己不往外推，
+    // 所以平时没有任何开销，也不经过姿态那条通道。报的是此刻实际的情况，不是「收到过什么消息」：
+    // 声像节点在不在、它现在在哪个方位、听者朝向离最近一帧姿态要求的朝向差多少
+    window.__wsReport = () => {
+        const deg = 180 / Math.PI;
+        // 在出声：在播、没有静音、音量不为 0（音量是 tick 里自己乘进 gain 的，0 就是没有声音）
+        const audible = (el) => !el.paused && !el.ended && !el.muted && el.volume > 0;
+        let playing = 0;
+        for (const el of attached.keys())
+            if (audible(el))
+                playing++;
+        // 顶层页面里在出声、却没有接进音频图的媒体（跨站又没有 CORS 的、接管失败的）：它们直接出声，不经过声像节点
+        let bypass = 0;
+        for (const el of new Set([...media, ...allMedia()]))
+            if (!attached.has(el) && audible(el))
+                bypass++;
+        // 位置是 setTargetAtTime 推过去的：读到的是这一刻正在生效的值。节点刚建、位置还在原点时方位没有意义
+        let at = null;
+        if (panner) {
+            const x = panner.positionX.value;
+            const z = panner.positionZ.value;
+            if (Math.hypot(x, z) > 1e-6)
+                at = Math.atan2(x, -z) * deg; // -Z 是正前方
+        }
+        // 听者的 forward 和 up 各自与最近一帧要求的差多少度，取大的那个：只侧倾不转头时 forward 不变，要靠 up 看出来
+        let turnErr = null;
+        if (ctx && poseBasisNow) {
+            const l = ctx.listener;
+            const gap = (x, y, z, [wx, wy, wz]) => {
+                const n = Math.hypot(x, y, z);
+                return n > 1e-9 ? Math.acos(Math.max(-1, Math.min(1, (x * wx + y * wy + z * wz) / n))) * deg : 180;
+            };
+            turnErr = Math.max(gap(l.forwardX.value, l.forwardY.value, l.forwardZ.value, poseBasisNow.forward), gap(l.upX.value, l.upY.value, l.upZ.value, poseBasisNow.up));
+        }
+        return {
+            graph: ctx !== null,
+            running: ctx !== null && ctx.state === 'running',
+            media: attached.size,
+            playing,
+            bypass,
+            on: spatialOn,
+            panner: panner !== null,
+            az: spatialAz,
+            at,
+            poseFrames,
+            // 最近一次是复位（q: null）时不算有姿态
+            poseAgeMs: poseQ !== null && poseArrival !== null ? performance.now() - poseArrival : null,
+            turnErr,
         };
     };
     window.__wsLoud = () => ({
